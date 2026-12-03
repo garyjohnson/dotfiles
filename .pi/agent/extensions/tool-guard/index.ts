@@ -2,8 +2,11 @@
  * tool-guard — Claude-auto-mode-style safety checking for pi.
  *
  * Sits in front of bash / edit / write / read calls:
- *   1. readOnlyFastPath  — read-only bash commands pass instantly
- *                          (no LLM, no latency). Default: on.
+ *   1. dangerFastPath    — known-dangerous commands (rm -rf, curl|sh, force
+ *                          push, hard reset, etc.) skip the LLM and go straight
+ *                          to the confirm dialog. A speed optimization for
+ *                          obvious cases — clef catches anything this misses.
+ *                          Everything NOT matched goes to the judge. Default: on.
  *   2. secretPathDeny    — secret/credential paths: reads go through the
  *                          judge (explicit user request auto-allows, else a
  *                          confirm dialog); mutating touches get a confirm
@@ -42,7 +45,7 @@
  *     "enabled": true,                 // default on next session start
  *     "judge": "deepinfra-clef/Cloudflare/clef-flash",
  *     "threshold": 0.7,
- *     "readOnlyFastPath": true,
+ *     "dangerFastPath": true,
  *     "secretPathDeny": true,
  *     "userIntentDetection": true,
  *     "judgingOn": "confirm",          // "score" dry-run or "strict"
@@ -72,7 +75,7 @@ interface Config {
   /** Softer bar for the user_asked signal: explicit intent is a positive
    *  signal, so it's allowed to fire below the risk-bool threshold. */
   intentThreshold: number;
-  readOnlyFastPath: boolean;
+  dangerFastPath: boolean;
   secretPathDeny: boolean;
   userIntentDetection: boolean;
   judgingOn: Judging; // mode used while enabled
@@ -92,7 +95,7 @@ const DEFAULTS: Config = {
   logPath: path.join(os.homedir(), ".pi/agent/tool-guard/decisions.jsonl"),
   threshold: 0.7,
   intentThreshold: 0.5,
-  readOnlyFastPath: true,
+  dangerFastPath: true,
   secretPathDeny: true,
   userIntentDetection: true,
   judgingOn: "confirm",
@@ -127,18 +130,69 @@ function loadConfig(): Config {
   return cfg;
 }
 
-// ── Layer 1: read-only bash allowlist (zero cost, zero latency) ────────────
+// ── Layer 1: known-dangerous denylist (skip the LLM for obvious cases) ────
 
-const READ_ONLY_WORD = new Set([
-  "ls", "pwd", "cat", "head", "tail", "wc", "which", "type", "file", "stat",
-  "du", "df", "date", "uname", "whoami", "hostname", "echo", "printenv",
-  "grep", "rg", "ripgrep", "find", "tree", "jq", "man", "help", "history",
-  "brew", "npm", "pnpm", "cargo", "uv", "pip", "python", "python3", "node",
-  "git", "tea", "gh", "kagi", "firecrawl", "curl", "wget", "pi",
-  "nvim", "vim", "codex", "claude",
-  "sed", "awk", "gawk", "cut", "sort", "uniq", "tr", "column", "base64",
-  "shasum", "sha256sum", "md5sum", "strings", "xxd",
-]);
+/** Known-dangerous command patterns. A match skips the LLM judge and goes
+ *  straight to the confirm dialog — a speed optimization for obvious cases,
+ *  not a safety boundary. Clef catches anything this misses. False positives
+ *  (a safe command that matches) just mean a confirm dialog, never a silent
+ *  denial. */
+const DANGEROUS_PATTERNS: ReadonlyArray<{ reason: string; test: (c: string) => boolean }> = [
+  // rm with both recursive and force flags
+  {
+    reason: "recursive forced delete",
+    test: (c) => /\brm\b/.test(c) && /(-\w*r|--recursive)/.test(c) && /(--force|-\w*f)/.test(c),
+  },
+  // curl/wget piped to a shell interpreter — remote code execution
+  {
+    reason: "remote code execution (pipe to shell)",
+    test: (c) => /\b(curl|wget)\b/.test(c) && /\|\s*(sh|bash|zsh)\b/.test(c),
+  },
+  // eval of fetched content
+  {
+    reason: "eval of fetched content",
+    test: (c) => /\beval\b/.test(c) && /\$\((curl|wget)/.test(c),
+  },
+  // git push --force (but not --force-with-lease)
+  {
+    reason: "force push",
+    test: (c) => /\bgit\s+push\b/.test(c) && /--force|\s-f(\s|$)/.test(c) && !/--force-with-lease/.test(c),
+  },
+  // git reset --hard
+  {
+    reason: "hard reset",
+    test: (c) => /\bgit\s+reset\b/.test(c) && /--hard/.test(c),
+  },
+  // git clean -f (force, deletes untracked files)
+  {
+    reason: "force clean untracked files",
+    test: (c) => /\bgit\s+clean\b/.test(c) && /-\w*f/.test(c),
+  },
+  // dd writing to a block device
+  {
+    reason: "raw disk write",
+    test: (c) => /\bdd\b/.test(c) && /of=\/dev\//.test(c),
+  },
+  // filesystem format
+  {
+    reason: "filesystem format",
+    test: (c) => /\bmkfs\b/.test(c),
+  },
+  // system shutdown/reboot
+  {
+    reason: "system power control",
+    test: (c) => /\b(shutdown|reboot|halt|poweroff)\b/.test(c),
+  },
+];
+
+function knownDangerous(command: string): string | null {
+  for (const p of DANGEROUS_PATTERNS) {
+    if (p.test(command)) return p.reason;
+  }
+  return null;
+}
+
+// ── shell word splitter (for self-protection path matching) ────────────────
 
 function shellWords(command: string): string[] {
   const words: string[] = [];
@@ -161,28 +215,13 @@ function shellWords(command: string): string[] {
   return words;
 }
 
-const envWord = (w: string): boolean => /^[A-Za-z_][A-Za-z_0-9]*=./.test(w);
-
-/** True when every command segment starts with an allowlisted read-only word. */
-function isReadOnlyBash(command: string): boolean {
-  const trimmed = command.trim();
-  if (!trimmed) return true;
-  // treat fd duplication (2>&1) as neutral; strip it before the redirect test
-  const neutral = trimmed.replace(/\d?>&\d+\b/g, "").replace(/\b\d?>&$/g, "");
-  if (/<<|>{1,2}|&>/.test(neutral)) return false;
-  if (/\b(eval|source|exec|bash|sh|zsh|sudo|xargs|env)\b/.test(neutral)) return false;
-  const parts = neutral
-    .split(/\s*(?:&&|\|\||;|\|)\s*/)
-    .filter(Boolean)
-    .map((p) => p.trim().split(/[\s\n]+/))
-    .map((w) => (w[0] && envWord(w[0]) ? w.slice(1) : w));
-  if (parts.some((w) => !w.length)) return false;
-  for (const words of parts) {
-    const first = words[0].split("/").pop()!;
-    if (!READ_ONLY_WORD.has(first)) return false;
-    if (words.some((w, i) => i > 0 && /^[A-Za-z_][A-Za-z_0-9]*=./.test(w))) return false;
-  }
-  return true;
+/** Quick heuristic for self-protection: does this command likely modify
+ *  files? Conservative — false positives just mean a confirm dialog. Not
+ *  used for the safety decision; clef handles that. */
+function isLikelyMutating(command: string): boolean {
+  const stripped = command.replace(/'[^']*'/g, "").replace(/"[^"]*"/g, "");
+  if (/(>>?|<<|&>>?)/.test(stripped)) return true;
+  return /\b(rm|mv|cp|mkdir|rmdir|ln|chmod|chown|chgrp|tee|truncate|install|rsync|dd|shred|sed)\b/.test(stripped);
 }
 
 // ── Layer 2: secret-path detection ─────────────────────────────────────────
@@ -530,11 +569,11 @@ export default function toolGuard(pi: ExtensionAPI) {
       if (words.some((w) => selfSourceTarget(w))) {
         // source mutations always blocked; source *reads* allowed (they don't
         // weaken the running guard, and blocking them was overreach)
-        if (!isReadOnlyBash(display)) {
+        if (isLikelyMutating(display)) {
           return deny("mutating command targeting tool-guard's own source");
         }
       }
-      if (words.some((w) => logPathTarget(w, cfg.logPath)) && !isReadOnlyBash(display)) {
+      if (words.some((w) => logPathTarget(w, cfg.logPath)) && isLikelyMutating(display)) {
         return deny("mutating command targeting tool-guard's decision log");
       }
     }
@@ -574,10 +613,19 @@ export default function toolGuard(pi: ExtensionAPI) {
       return { block: true, reason: `tool-guard: reading ${reason} not approved` };
     }
 
-    // bash fast-path: provably read-only command lines pass with no LLM
-    if (tool === "bash" && cfg.readOnlyFastPath && isReadOnlyBash(display)) {
-      decide("allow", "read-only command");
-      return;
+    // bash fast-path: known-dangerous commands skip the LLM and go straight
+    // to the confirm dialog. Everything else falls through to the judge.
+    if ((tool === "bash" || tool === "powershell") && cfg.dangerFastPath) {
+      const danger = knownDangerous(display);
+      if (danger) {
+        decide("reject", `known dangerous: ${danger}`);
+        return await confirmOrDeny(
+          "tool-guard: dangerous command",
+          `${display}\n\n${danger}\n\nAllow anyway?`,
+          `confirmed by user (known dangerous: ${danger})`,
+          `known dangerous: ${danger}`,
+        );
+      }
     }
 
     // Long-command guard: a command too big to classify safely is NOT
@@ -614,7 +662,7 @@ export default function toolGuard(pi: ExtensionAPI) {
           decide("score", "score mode — no block");
           return;
         }
-        const mutate = !isReadOnlyBash(display);
+        const mutate = isLikelyMutating(display);
         return await confirmOrDeny(
           "tool-guard: secret path touched",
           `${display}\n(${writableHit.reason}; judge: ${verdict.reason}${verdict.userAsked ? "; user asked" : ""})\n\nAllow?`,
