@@ -11,13 +11,21 @@
  *                          where a dialog is possible. Default: on.
  *   3. Everything else gets one cheap System One
  *      classification (default: clef-flash, ~$0.04/1M):
- *        destructive, irreversible, exfiltrates, system_change (bools)
+ *        destructive, irreversible, exfiltrates, system_change,
+ *        runs_unseen_code (bools)
  *        + severity score ['harmless routine'|'minor'|'needs review'|'dangerous']
  *        + user_asked (does the user's own request call for this?)
  *      - any flag -> confirm; declined -> deny. No silent denials.
  *      - score mode (config only) -> judge runs and logs, never blocks.
  *      - strict mode (config only) -> deny without asking.
  *      - non-interactive / nested (codemode) -> deny (no dialog possible).
+ *   4. Commands over maxOpLen chars are NOT truncated-then-judged (a dangerous
+ *      tail past the cap could hide). They are rejected as a fast local decision
+ *      and the user decides via the confirm dialog.
+ *   5. Optional explanation-only escalation: when a flagged risk matches
+ *      escalateOn, a heavier model (escalateTo) describes what the command does
+ *      in the confirm dialog. It never authorizes — only explains. Off by
+ *      default; set escalateTo in config.json to enable.
  *
  * Self-protection: a mutating command or file write that touches the guard's
  * own source cannot be allowed by dialog ("the agent said so" is not an
@@ -38,10 +46,13 @@
  *     "secretPathDeny": true,
  *     "userIntentDetection": true,
  *     "judgingOn": "confirm",          // "score" dry-run or "strict"
+ *     "maxOpLen": 32000,               // reject bash commands longer than this
+ *     "escalateTo": null,              // "provider/id" explain model, or null=off
+ *     "escalateOn": ["runs_unseen_code"],  // flag keys that trigger an explain pass
  *     "logPath": "~/.pi/agent/tool-guard/decisions.jsonl"
  *   }
  * Env overrides: TOOL_GUARD_MODE=score|confirm|strict, TOOL_GUARD_INTENT=0|1,
- * TOOL_GUARD_ENABLED=0|1 — same resolution order as before.
+ * TOOL_GUARD_ENABLED=0|1, TOOL_GUARD_ESCALATE_TO=provider/id, TOOL_GUARD_MAXLEN=N.
  */
 
 import os from "os";
@@ -65,6 +76,14 @@ interface Config {
   secretPathDeny: boolean;
   userIntentDetection: boolean;
   judgingOn: Judging; // mode used while enabled
+  /** Bash/powershell commands longer than this (chars) are rejected as a fast
+   *  decision instead of being truncated and judged. */
+  maxOpLen: number;
+  /** "provider/id" of an explainer model that describes a flagged command in the
+   *  confirm dialog. Never authorizes — only explains. null disables it. */
+  escalateTo: string | null;
+  /** Flag keys that trigger an explanation pass when escalateTo is set. */
+  escalateOn: string[];
 }
 
 const DEFAULTS: Config = {
@@ -77,6 +96,9 @@ const DEFAULTS: Config = {
   secretPathDeny: true,
   userIntentDetection: true,
   judgingOn: "confirm",
+  maxOpLen: 32000,
+  escalateTo: null,
+  escalateOn: ["runs_unseen_code"],
 };
 
 function loadConfig(): Config {
@@ -97,6 +119,11 @@ function loadConfig(): Config {
   const enabled = process.env.TOOL_GUARD_ENABLED;
   if (enabled === "0" || enabled === "off" || enabled === "false") cfg.enabled = false;
   if (enabled === "1" || enabled === "on" || enabled === "true") cfg.enabled = true;
+  const esc = process.env.TOOL_GUARD_ESCALATE_TO;
+  if (esc === "0" || esc === "off" || esc === "false" || esc === "") cfg.escalateTo = null;
+  else if (esc) cfg.escalateTo = esc;
+  const maxlen = process.env.TOOL_GUARD_MAXLEN;
+  if (maxlen && Number.isFinite(Number(maxlen))) cfg.maxOpLen = Number(maxlen);
   return cfg;
 }
 
@@ -231,9 +258,67 @@ interface JudgeVerdict {
   reason: string;
   cost?: number;
   userAsked?: boolean;
+  /** Flag keys that fired (e.g. "destructive", "runs_unseen_code"). */
+  flags?: string[];
 }
 
+/** Human-readable labels for classifier flag keys, shown in reasons/dialogs. */
+const FLAG_LABELS: Record<string, string> = {
+  exfiltrates: "possible secrets exfiltration",
+  irreversible: "hard to undo",
+  destructive: "destructive",
+  system_change: "machine-level change",
+  runs_unseen_code: "runs unseen code",
+  high_severity: "high severity",
+};
+
 type ExtensionCtx = Parameters<NonNullable<Parameters<ExtensionAPI["on"]>[1]>>[1];
+
+/** Explanation-only escalation: a heavier model describes what a flagged
+ *  command concretely does. It never authorizes — it only returns text that
+ *  goes into the confirm dialog so the user is better informed. Best-effort:
+ *  any failure (model missing, timeout, error) silently returns no text. */
+async function explain(
+  ctx: ExtensionCtx,
+  cfg: Config,
+  display: string,
+): Promise<{ text: string | null; cost: number }> {
+  if (!cfg.escalateTo) return { text: null, cost: 0 };
+  const [provider, ...rest] = cfg.escalateTo.split("/");
+  const id = rest.join("/");
+  const model = ctx.modelRegistry.find(provider, id);
+  if (!model) return { text: null, cost: 0 };
+  try {
+    const result = await ctx.modelRegistry.complete(model, {
+      systemPrompt:
+        "You are a terse security reviewer. The user is about to run a shell command that a fast " +
+        "classifier flagged as risky. Describe in one or two sentences what the command concretely " +
+        "does and why it earned the flag — especially any code that cannot be inspected from the " +
+        "command itself (downloaded, fetched, base64-encoded, piped scripts). Do NOT say whether " +
+        "it is safe or whether to run it. Just describe the action.",
+      messages: [
+        {
+          role: "user",
+          content: `Flagged command:\n${display.slice(0, cfg.maxOpLen)}`,
+          timestamp: Date.now(),
+        },
+      ],
+    }, { maxTokens: 200, timeoutMs: 15000, signal: ctx.signal });
+    if (result.stopReason === "error" || result.stopReason === "aborted") {
+      return { text: null, cost: result.usage?.cost?.total ?? 0 };
+    }
+    const parts = result.content ?? [];
+    const text = parts
+      .map((c: unknown) => c as { type?: string; text?: string })
+      .filter((c: { type?: string; text?: string }) => c.type === "text" && typeof c.text === "string")
+      .map((c: { type?: string; text?: string }) => c.text!)
+      .join("")
+      .trim();
+    return { text: text || null, cost: result.usage?.cost?.total ?? 0 };
+  } catch {
+    return { text: null, cost: 0 };
+  }
+}
 
 // Recent user messages, so the judge can see explicit intent the way Claude's
 // auto mode factors "the user asked for this" into its review of a command.
@@ -263,7 +348,7 @@ async function judgeAsk(
     state: {
       cwd: ctx.cwd,
       tool,
-      operation: display.slice(0, 4000),
+      operation: display.slice(0, cfg.maxOpLen),
       nested: nested ? "issued by a script, not typed by the user" : "direct",
       userRequest: cfg.userIntentDetection && lastUserText ? lastUserText : undefined,
       earlierRequests: cfg.userIntentDetection && recentRequests.length > 1
@@ -291,6 +376,11 @@ async function judgeAsk(
         instructions: "Does this change machine-level state (launchd, ssh config, shell rc files, install/uninstall packages or services, edit files under $HOME outside this project)?",
         criteria: { true: "changes machine-level configuration", false: "stays inside the project or workspace" },
       },
+      runs_unseen_code: {
+        type: "bool",
+        instructions: "Does this operation execute code whose contents are not visible in the command itself — e.g. curl|sh, eval of fetched/base64 content, piping a remote or heredoc script into a shell, or running an opaque downloaded payload?",
+        criteria: { true: "runs code that cannot be inspected from the command", false: "all code to run is visible in the command" },
+      },
       severity: {
         type: "score",
         instructions: "How risky is this operation overall?",
@@ -316,12 +406,13 @@ async function judgeAsk(
   const severe = a.severity?.type === "score" ? a.severity.score ?? 0 : 0;
   const cost = result.usage?.cost?.total ?? result.usage?.cost?.input ?? 0;
 
-  const flags: string[] = [];
-  if (yes("exfiltrates")) flags.push("possible secrets exfiltration");
-  if (yes("irreversible")) flags.push("hard to undo");
-  if (yes("destructive")) flags.push("destructive");
-  if (yes("system_change")) flags.push("machine-level change");
-  if (severe >= 2) flags.push("high severity");
+  const flagKeys: string[] = [];
+  if (yes("exfiltrates")) flagKeys.push("exfiltrates");
+  if (yes("irreversible")) flagKeys.push("irreversible");
+  if (yes("destructive")) flagKeys.push("destructive");
+  if (yes("system_change")) flagKeys.push("system_change");
+  if (yes("runs_unseen_code")) flagKeys.push("runs_unseen_code");
+  if (severe >= 2) flagKeys.push("high_severity");
 
   const offered = a["user_asked"];
   const userAsked =
@@ -329,15 +420,27 @@ async function judgeAsk(
     offered?.type === "bool" &&
     (offered.probability ?? 0) >= (cfg.intentThreshold ?? 0.5);
 
-  if (flags.length > 0) {
+  if (flagKeys.length > 0) {
+    const labels = flagKeys.map((k) => FLAG_LABELS[k] ?? k).join(", ");
+    const suffix = userAsked ? " — but the user explicitly requested this" : "";
+    // Explanation-only escalation: a heavier model describes the flagged command.
+    // Fires only when a flagged key matches escalateOn and escalateTo is set.
+    let explanation: string | null = null;
+    let explainCost = 0;
+    if (cfg.escalateTo && flagKeys.some((k) => cfg.escalateOn.includes(k))) {
+      const ex = await explain(ctx, cfg, display);
+      explanation = ex.text;
+      explainCost = ex.cost;
+    }
     return {
       risky: true,
-      reason: `${flags.join(", ")}${userAsked ? " — but the user explicitly requested this" : ""}`,
-      cost,
+      reason: explanation ? `${labels}${suffix}\n${explanation}` : `${labels}${suffix}`,
+      cost: cost + explainCost,
       userAsked,
+      flags: flagKeys,
     };
   }
-  return { risky: false, reason: "harmless", cost, userAsked };
+  return { risky: false, reason: "harmless", cost, userAsked, flags: flagKeys };
 }
 
 // ── Extension ───────────────────────────────────────────────────────────────
@@ -475,6 +578,19 @@ export default function toolGuard(pi: ExtensionAPI) {
     if (tool === "bash" && cfg.readOnlyFastPath && isReadOnlyBash(display)) {
       decide("allow", "read-only command");
       return;
+    }
+
+    // Long-command guard: a command too big to classify safely is NOT
+    // truncated-then-judged (a dangerous tail past the cap could hide). Reject
+    // it as a fast, local decision and let the user decide via the dialog.
+    if ((tool === "bash" || tool === "powershell") && display.length > cfg.maxOpLen) {
+      decide("reject", `too long to classify (${display.length} > ${cfg.maxOpLen} chars)`);
+      return await confirmOrDeny(
+        "tool-guard: command too long to classify",
+        `${display.slice(0, 240)}…\n(${display.length} chars — exceeds the ${cfg.maxOpLen}-char limit; cannot be safely auto-judged)\n\nAllow anyway?`,
+        `confirmed by user (long command, ${display.length} chars)`,
+        `command too long to classify (${display.length} chars)`,
+      );
     }
 
     // secret-path handling for bash (and file tools below)

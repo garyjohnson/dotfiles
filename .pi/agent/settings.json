@@ -1,10 +1,10 @@
 {
-  "lastChangelogVersion": "1.6.0",
+  "lastChangelogVersion": "1.7.0",
   "defaultProvider": "deepinfra",
   "defaultTools": [
     "+codemode"
   ],
-  "defaultModel": "zai-org/GLM-5.3",
+  "defaultModel": "zai-org/GLM-5.2",
   "theme": "catppuccin-macchiato",
   "packages": [
     "npm:@sherif-fanous/pi-catppuccin",
@@ -36,14 +36,15 @@
     "deepinfra/zai-org/GLM-5.3",
     "deepinfra/zai-org/GLM-5.3-Flash",
     "deepinfra/MiniMaxAI/MiniMax-M3",
-    "llama.cpp/Qwen3.8-27B-Q4_K_M"
+    "llama.cpp/Qwen3.8-27B-Q4_K_M",
+    "deepinfra/zai-org/GLM-5.2"
   ],
   "themes": [
     "-themes/rainbow-cute.json"
   ],
   "extensionChangelogVersions": {
     "{\"source\":\"git:github.com/tmustier/pi-extensions\",\"scope\":\"user\"}": "0.1.67",
-    "{\"source\":\"npm:pi-subagents\",\"scope\":\"user\"}": "0.89.2",
+    "{\"source\":\"npm:pi-subagents\",\"scope\":\"user\"}": "0.90.0",
     "{\"source\":\"npm:pi-prompt-template-model\",\"scope\":\"user\"}": "0.12.3"
   }
 }
