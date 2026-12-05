@@ -241,6 +241,18 @@ npm install -g --force codex firecrawl-cli appwrite-cli obsidian-headless
 nodenv rehash
 success "npm globals installed!"
 
+# --- Obsidian sync (optional) ---
+
+step "📓 Obsidian sync"
+
+prompt "Set up Obsidian note sync? [y/N]: "
+read obsidian_answer
+if [[ "$obsidian_answer" =~ ^[Yy] ]]; then
+  bash "$DOTFILES_DIR/setup-obsidian-sync.sh"
+else
+  skip "Skipping — run $DOTFILES_DIR/setup-obsidian-sync.sh anytime"
+fi
+
 # --- pi (managed installer) ---
 
 step "🥧 pi"

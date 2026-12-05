@@ -99,6 +99,14 @@ Conventions:
 
 `Notes/Homelab/IPs.md` is the hostname → IP reference for the homelab; keep it current when host IPs change or are added.
 
+## Obsidian note sync
+
+The vault syncs through Obsidian Sync (official service, remote vault `notes`), not git.
+
+- **Linux (headless):** `obsidian-headless` CLI (`ob`, npm global) + systemd user service `obsidian-sync.service` (unit in this repo, symlinked into `~/.config/systemd/user/`) running `ob sync --continuous`. Linger is enabled so it syncs at boot without a login session. Check with `systemctl --user status obsidian-sync`; logs via `journalctl --user -u obsidian-sync`.
+- **macOS:** no service — the Obsidian desktop app (Brewfile cask) does the syncing. Never run headless `ob sync` on a machine where the app syncs the same vault (data conflicts).
+- Setup is idempotent via `setup-obsidian-sync.sh`; the dev setup scripts offer it after npm globals. Interactive bits: `ob login` and the vault's sync encryption password during `ob sync-setup`.
+
 ## SigNoz logs (production)
 
 Production ships logs to the self-hosted SigNoz at `https://signoz.home.usefulbits.io`. There is no CLI; query the REST API with the key from `~/.profile-env` (`SIGNOZ_API_KEY`) in a `SIGNOZ-API-KEY` header (not `Authorization: Bearer`).

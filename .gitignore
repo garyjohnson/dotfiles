@@ -2,6 +2,7 @@
 .config/*
 !.config/nvim
 !.config/herdr
+!.config/systemd
 .config/nvim/lazy-lock.json
 Brewfile.lock.json
 .local/bin/bin/
