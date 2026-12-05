@@ -77,9 +77,7 @@ them; do not guess fields.
    no em-dashes or ×).
 2. **Server** (if new): `POST /api/v1/servers` with
    `{name, ip, port, user, private_key_uuid, instant_validate: true}`.
-   The key UUID is **not** exposed by the API (always null) — get it from
-   the DB: `ssh proxmox01 "pct exec 124 -- docker exec coolify-db psql -U
-   coolify -d coolify -t -A -c \"SELECT id, uuid, name FROM private_keys;\""`
+   Key UUIDs + fingerprints: `GET /api/v1/security/keys`.
    Match the pubkey to the target guest by fingerprint (authorized_keys on
    a server that already works is the source).
 3. **App**: `POST /api/v1/applications/private-deploy-key` with
@@ -94,11 +92,16 @@ them; do not guess fields.
    `{key, value, is_runtime, is_buildtime}`.
 5. **Deploy**: `POST /api/v1/deploy {uuid}` — poll the app status until
    `running:healthy` (not just deployment `finished`).
-6. **State the API hides** — read via the DB:
-   `application_deployment_queues` (full deploy logs in `logs`),
-   `server_settings` (`is_reachable`/`is_usable` — set true after fixing the
-   underlying SSH problem if validation flags went false), `servers`,
-   `private_keys` (fingerprint column; never dump key material).
+6. **Logs and state: use the API, never the database.** Do not psql into
+   `coolify-db`. Endpoints that cover what you need:
+   - `GET /api/v1/applications/{uuid}/logs` — application runtime logs
+   - `GET /api/v1/deployments/applications/{uuid}` — deployment history,
+     each record embedding its full deployment log
+   - `GET /api/v1/deployments/{deployment_uuid}` — single deployment
+   - `GET /api/v1/security/keys` — private key UUIDs + fingerprints
+   If the API genuinely does not expose something, ask the user — do not
+   go around it. If server validation flags go false, fix the underlying
+   SSH problem and re-validate; do not edit settings rows directly.
 
 ## Routing: which caddy serves what
 
