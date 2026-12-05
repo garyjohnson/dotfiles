@@ -159,6 +159,7 @@
             "cacheRead": 0.26,
             "cacheWrite": 0
           },
+          "promptCache": { "short": 300 },
           "compat": {
             "thinkingFormat": "zai"
           }
@@ -195,7 +196,8 @@
             "output": 1.1,
             "cacheRead": 0.056,
             "cacheWrite": 0
-          }
+          },
+          "promptCache": { "short": 300 },
         },
         {
           "id": "Qwen/Qwen3-Coder-480B-A35B-Instruct",
@@ -212,7 +214,8 @@
             "output": 1.6,
             "cacheRead": 0,
             "cacheWrite": 0
-          }
+          },
+          "promptCache": { "short": 300 },
         },
         {
           "id": "Qwen/Qwen3.6-35B-A3B",
@@ -230,6 +233,7 @@
             "cacheRead": 0,
             "cacheWrite": 0
           },
+          "promptCache": { "short": 300 },
           "compat": {
             "thinkingFormat": "qwen"
           }
@@ -249,6 +253,7 @@
             "cacheRead": 0.2,
             "cacheWrite": 0
           },
+          "promptCache": { "short": 300 },
           "compat": {
             "thinkingFormat": "qwen"
           }
@@ -267,7 +272,8 @@
             "output": 2.6,
             "cacheRead": 0.1,
             "cacheWrite": 0
-          }
+          },
+          "promptCache": { "short": 300 },
         },
         {
           "id": "deepseek-ai/DeepSeek-V4-Flash",
@@ -284,6 +290,7 @@
             "cacheRead": 0.018,
             "cacheWrite": 0
           },
+          "promptCache": { "short": 300 },
           "compat": {
             "thinkingFormat": "deepseek"
           }
@@ -303,6 +310,7 @@
             "cacheRead": 0.018,
             "cacheWrite": 0
           },
+          "promptCache": { "short": 300 },
           "compat": {
             "thinkingFormat": "deepseek"
           }
@@ -323,6 +331,7 @@
             "cacheRead": 0.006,
             "cacheWrite": 0
           },
+          "promptCache": { "short": 300 },
           "compat": {
             "thinkingFormat": "deepseek"
           }
@@ -342,7 +351,8 @@
             "output": 3.5,
             "cacheRead": 0.15,
             "cacheWrite": 0
-          }
+          },
+          "promptCache": { "short": 300 },
         },
         {
           "id": "moonshotai/Kimi-K2.7-Code",
@@ -358,7 +368,8 @@
             "output": 3.5,
             "cacheRead": 0.15,
             "cacheWrite": 0
-          }
+          },
+          "promptCache": { "short": 300 },
         },
         {
           "id": "Qwen/Qwen3-VL-235B-A22B-Instruct",
@@ -376,6 +387,7 @@
             "cacheRead": 0.11,
             "cacheWrite": 0
           },
+          "promptCache": { "short": 300 },
           "compat": {
             "thinkingFormat": "qwen"
           }
@@ -395,7 +407,8 @@
             "output": 14.25,
             "cacheRead": 0.285,
             "cacheWrite": 0
-          }
+          },
+          "promptCache": { "short": 300 },
         },
         {
           "id": "zai-org/GLM-5.2",
@@ -412,6 +425,7 @@
             "cacheRead": 0.18,
             "cacheWrite": 0
           },
+          "promptCache": { "short": 300 },
           "compat": {
             "thinkingFormat": "zai"
           }
@@ -431,6 +445,7 @@
             "cacheRead": 0.12,
             "cacheWrite": 0
           },
+          "promptCache": { "short": 300 },
           "compat": {
             "thinkingFormat": "zai"
           }
@@ -451,6 +466,7 @@
             "cacheRead": 0.03,
             "cacheWrite": 0
           },
+          "promptCache": { "short": 300 },
           "compat": {
             "thinkingFormat": "zai"
           }
