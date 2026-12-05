@@ -356,6 +356,18 @@ info "Installing..."
 brew install --cask codex
 success "Codex installed!"
 
+# --- Skills ---
+
+step "✨ Skills"
+
+eval "$(nodenv init - bash)"
+info "Installing firecrawl skills..."
+npx --yes skills add -g firecrawl/cli -y
+npx --yes skills add -g firecrawl/skills -y
+info "Installing grill-me..."
+npx --yes skills add -g mattpocock/skills --skill grill-me -y
+success "Skills installed!"
+
 # --- App Store installs ---
 
 step "🏪 App Store"
