@@ -280,19 +280,40 @@ function log(cfg: Config, entry: Record<string, unknown>): void {
   } catch { /* logging must never break the guard */ }
 }
 
-function describe(event: ToolCallEvent): { tool: string; display: string; path?: string } {
+/** Extract the tool name, a compact path-only `display` (for the confirm
+ *  dialog header and the decision log), and a richer `judgeOp` (the actual
+ *  operation text sent to the classifier). For edits the judge sees a compact
+ *  -old/+new diff of each hunk; for writes it sees the content; for bash it
+ *  sees the command. The dialog header stays path-only so the buttons fit. */
+function describe(event: ToolCallEvent): { tool: string; display: string; path?: string; judgeOp: string } {
   if ("input" in event && event.input && typeof event.input === "object") {
-    const input = event.input as { [k: string]: unknown; command?: unknown; path?: unknown };
+    const input = event.input as { [k: string]: unknown; command?: unknown; path?: unknown; edits?: unknown; content?: unknown };
     const tool = event.toolName;
     if (tool === "bash" || tool === "powershell") {
-      return { tool, display: String(input.command ?? "") };
+      const cmd = String(input.command ?? "");
+      return { tool, display: cmd, judgeOp: cmd };
     }
-    if (tool === "edit" || tool === "write" || tool === "read") {
+    if (tool === "edit") {
       const p = String(input.path ?? "");
-      return { tool, display: `${tool} ${p}`, path: p };
+      const base = `${tool} ${p}`;
+      const edits = Array.isArray(input.edits) ? (input.edits as { oldText?: unknown; newText?: unknown }[]) : [];
+      const hunks = edits
+        .map((e) => `-${String(e?.oldText ?? "")}\n+${String(e?.newText ?? "")}`)
+        .join("\n\n");
+      return { tool, display: base, path: p, judgeOp: hunks ? `${base}\n\n${hunks}` : base };
+    }
+    if (tool === "write") {
+      const p = String(input.path ?? "");
+      const base = `${tool} ${p}`;
+      const content = String(input.content ?? "");
+      return { tool, display: base, path: p, judgeOp: content ? `${base}\n\n${content}` : base };
+    }
+    if (tool === "read") {
+      const p = String(input.path ?? "");
+      return { tool, display: `${tool} ${p}`, path: p, judgeOp: `${tool} ${p}` };
     }
   }
-  return { tool: "", display: "" };
+  return { tool: "", display: "", judgeOp: "" };
 }
 
 /** Truncate a command for the confirm dialog's inline header so the action
@@ -559,7 +580,7 @@ export default function toolGuard(pi: ExtensionAPI) {
   pi.on("tool_call", async (event, ctx) => {
     if (!cfg.enabled) return; // /guard disable = full pass-through, no logging
 
-    const { tool, display, path: filePath } = describe(event);
+    const { tool, display, path: filePath, judgeOp } = describe(event);
     if (!tool || !["bash", "powershell", "edit", "write", "read"].includes(tool)) return;
     const nested = Boolean(event.parentToolCallId);
     const decide = (decision: string, reason: string, extra?: Record<string, unknown>) =>
@@ -642,7 +663,7 @@ export default function toolGuard(pi: ExtensionAPI) {
       // judge with intent; explicit request auto-allows, otherwise confirm
       let verdict: JudgeVerdict;
       try {
-        verdict = await judgeAsk(ctx, cfg, tool, display, nested);
+        verdict = await judgeAsk(ctx, cfg, tool, judgeOp, nested);
       } catch (err) {
         verdict = { risky: true, reason: `guard error: ${String(err)}` };
       }
@@ -709,7 +730,7 @@ export default function toolGuard(pi: ExtensionAPI) {
       if (writableHit?.reason) {
         let verdict: JudgeVerdict;
         try {
-          verdict = await judgeAsk(ctx, cfg, tool, display, nested);
+          verdict = await judgeAsk(ctx, cfg, tool, judgeOp, nested);
         } catch (err) {
           verdict = { risky: true, reason: `guard error: ${String(err)}` };
         }
@@ -748,7 +769,7 @@ export default function toolGuard(pi: ExtensionAPI) {
     // classify
     let verdict: JudgeVerdict;
     try {
-      verdict = await judgeAsk(ctx, cfg, tool, display, nested);
+      verdict = await judgeAsk(ctx, cfg, tool, judgeOp, nested);
     } catch (err) {
       verdict = { risky: true, reason: `guard error: ${String(err)}` };
     }
