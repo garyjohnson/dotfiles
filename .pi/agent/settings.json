@@ -1,5 +1,5 @@
 {
-  "lastChangelogVersion": "1.7.0",
+  "lastChangelogVersion": "1.8.0",
   "defaultProvider": "deepinfra",
   "defaultTools": [
     "+codemode"
@@ -27,6 +27,29 @@
   "defaultThinkingLevel": "medium",
   "hideThinkingBlock": true,
   "enableInstallTelemetry": false,
+  // Warn in the TUI when a response re-bills a large cache (after idle gaps or model
+  // switches), show compaction/branch-summary costs, and show cache-warming costs.
+  "notices": {
+    "cacheMisses": true,
+    "compactionCosts": true,
+    "cacheWarming": true
+  },
+  // Two-tier compaction strategy for 1M-window DeepInfra models:
+  //   1. Proactive notice at ~250k (idle-cache-warning extension on turn_end) suggests
+  //      manual /compact — cold starts there are ~$0.30, cached turns ~$0.03.
+  //   2. Auto-compaction safety net at ~549k (500k reserve) catches it if the notice
+  //      is ignored — cold starts there are ~$0.66, still well below the ~$0.90 at 750k
+  //      that the default ~1M threshold would allow.
+  "compaction": {
+    "modelOverrides": {
+      "deepinfra/zai-org/GLM-5.3": {
+        "reserveTokens": 500000
+      },
+      "deepinfra/zai-org/GLM-5.2": {
+        "reserveTokens": 500000
+      }
+    }
+  },
   "enabledModels": [
     "deepinfra/moonshotai/Kimi-K2.7-Code",
     "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash",

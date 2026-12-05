@@ -137,7 +137,11 @@
         "supportsDeveloperRole": false,
         "supportsReasoningEffort": false,
         "supportsStrictMode": false,
-        "maxTokensField": "max_tokens"
+        "maxTokensField": "max_tokens",
+        // Send a session-scoped prompt_cache_key on every request so DeepInfra routes
+        // near-identical prefixes to the same cache entry. Recommended by DeepInfra:
+        // https://docs.deepinfra.com/chat/prompt-caching#explicit-cache-keys
+        "promptCacheKeyMode": "enabled"
       },
       "models": [
         {
