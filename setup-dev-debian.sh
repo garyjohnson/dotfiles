@@ -237,7 +237,7 @@ fi
 step "📦 npm globals"
 
 eval "$(nodenv init - bash)"
-npm install -g --force codex firecrawl-cli appwrite-cli
+npm install -g --force codex firecrawl-cli appwrite-cli obsidian-headless
 nodenv rehash
 success "npm globals installed!"
 
