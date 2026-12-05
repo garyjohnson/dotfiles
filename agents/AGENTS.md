@@ -144,6 +144,22 @@ EOF
 - Don't echo the key into transcripts; keep it in the shell variable.
 - Local dev isn't wired up (`SIGNOZ_OTLP_ENDPOINT` empty in the app `.env`s) — production only.
 
+## Homelab service deployments
+
+Before creating CTs, allocating IPs, cloning guests, or deploying services via Coolify/caddy: read `~/repositories/dotfiles/agents/HOMELAB_DEPLOYS.md` in full.
+
+## Agent conduct: credentials
+
+- **Never go looking for credentials.** Don't grep dotfiles, env files, notes, shell history, or keychains hunting for API keys, tokens, or passwords.
+- **Ask instead.** When a task needs a credential, say so and ask where it lives (usually 1Password). The user will point to a specific item or paste it.
+- **Use `op` for 1Password** when given an item: `op read 'op://<vault>/<item>/<field>'` into a shell variable — never echo the value into transcripts, files, or logs.
+- Naming a credential in conversation grants access to that credential only, for that task.
+
+## Agent conduct: blocked approvals
+
+- When an operation is blocked waiting for user approval (Touch ID, keychain, SSH-agent, 1Password prompt) or fails/times out on auth: **stop.** Do not hunt for workaround paths — alternate agent sockets, alternate keys, alternate credentials, retry loops, or environment manipulation.
+- Say what's blocked and ask the user to approve or retry. They may be away from the machine; that is fine, wait.
+
 ## The vibe
 
 Setup scripts are intentionally cute (pink/lavender/sparkle output). That's on purpose, keep it that way. Changes should be idempotent — running a script twice should be safe and skip what's already done.
