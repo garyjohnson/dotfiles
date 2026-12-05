@@ -4,7 +4,7 @@
   "defaultTools": [
     "+codemode"
   ],
-  "defaultModel": "zai-org/GLM-5.2",
+  "defaultModel": "zai-org/GLM-5.3",
   "theme": "catppuccin-macchiato",
   "packages": [
     "npm:@sherif-fanous/pi-catppuccin",
