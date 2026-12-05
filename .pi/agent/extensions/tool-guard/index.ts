@@ -30,6 +30,11 @@
  *      in the confirm dialog. It never authorizes — only explains. Off by
  *      default; set escalateTo in config.json to enable.
  *
+ * Confirm dialogs use a select with Allow / Block (plus "View full command"
+ * when the command is too long to show inline). "View full command" opens the
+ * scrollable editor — Esc or Enter returns to the select — so long commands
+ * no longer push the buttons off-screen.
+ *
  * Self-protection: a mutating command or file write that touches the guard's
  * own source cannot be allowed by dialog ("the agent said so" is not an
  * approval path for disabling the safety layer). Reading the guard's own
@@ -290,6 +295,29 @@ function describe(event: ToolCallEvent): { tool: string; display: string; path?:
   return { tool: "", display: "" };
 }
 
+/** Truncate a command for the confirm dialog's inline header so the action
+ *  buttons stay on screen. The full command is shown via the "View full
+ *  command" option, which opens the scrollable editor (ctrl+g for an external
+ *  pager). Returns the truncated preview and whether truncation happened —
+ *  "View full command" is offered only when truncation occurred. */
+function previewCommand(display: string): { text: string; truncated: boolean } {
+  const MAX_CHARS = 400;
+  const MAX_LINES = 6;
+  let out = display;
+  let truncated = false;
+  const lines = display.split("\n");
+  if (lines.length > MAX_LINES) {
+    out = lines.slice(0, MAX_LINES).join("\n");
+    truncated = true;
+  }
+  if (out.length > MAX_CHARS) {
+    out = out.slice(0, MAX_CHARS);
+    truncated = true;
+  }
+  if (truncated) out += `\n… (${display.length} chars total — select "View full command" to see all)`;
+  return { text: out, truncated };
+}
+
 // ── Layer 3: classifier judge ───────────────────────────────────────────────
 
 interface JudgeVerdict {
@@ -535,20 +563,40 @@ export default function toolGuard(pi: ExtensionAPI) {
       decide("deny", why, extra);
       return { block: true, reason: `tool-guard: ${why}` };
     };
+    // Confirm with Allow / Block, plus a scrollable "View full command" option
+    // when the command is too long to show inline (the select header word-wraps
+    // with no height cap, so a long command pushes the buttons off-screen). The
+    // editor is view-only here — its submitted text is ignored; Esc or Enter
+    // closes it and returns to the select. `previewCommand` (module scope)
+    // truncates the inline preview so the action buttons always fit.
     const confirmOrDeny = async (
       title: string,
-      body: string,
+      display: string,
+      summary: string,
       allowReason: string,
       denyReason: string,
     ): Promise<unknown> => {
       if (noDialog) {
         return deny(`${denyReason} (no dialog possible: ${nested ? "script-issued" : !ctx.hasUI ? "non-interactive" : "strict mode"})`);
       }
-      const ok = await ctx.ui.confirm(title, body);
-      decide(ok ? "allow" : "deny", ok ? "confirmed by user" : `user declined (${denyReason})`);
-      if (!ok) return { block: true, reason: `tool-guard: ${denyReason} — not approved` };
-      decide("allow", allowReason);
-      return;
+      const { text: preview, truncated } = previewCommand(display);
+      const header = `${title}\n${preview}${summary ? `\n${summary}` : ""}`;
+      const options = truncated ? ["Allow", "Block", "View full command"] : ["Allow", "Block"];
+      for (;;) {
+        const choice = await ctx.ui.select(header, options);
+        if (choice === "Allow") {
+          decide("allow", "confirmed by user");
+          decide("allow", allowReason);
+          return;
+        }
+        if (choice === "View full command") {
+          await ctx.ui.editor("tool-guard — full command (Esc or Enter to return)", display);
+          continue;
+        }
+        // "Block", cancel (undefined), or timeout → deny
+        decide("deny", `user declined (${denyReason})`);
+        return { block: true, reason: `tool-guard: ${denyReason} — not approved` };
+      }
     };
 
     // Self-protection first, so it can't be short-circuited below:
@@ -621,7 +669,8 @@ export default function toolGuard(pi: ExtensionAPI) {
         decide("reject", `known dangerous: ${danger}`);
         return await confirmOrDeny(
           "tool-guard: dangerous command",
-          `${display}\n\n${danger}\n\nAllow anyway?`,
+          display,
+          danger,
           `confirmed by user (known dangerous: ${danger})`,
           `known dangerous: ${danger}`,
         );
@@ -635,7 +684,8 @@ export default function toolGuard(pi: ExtensionAPI) {
       decide("reject", `too long to classify (${display.length} > ${cfg.maxOpLen} chars)`);
       return await confirmOrDeny(
         "tool-guard: command too long to classify",
-        `${display.slice(0, 240)}…\n(${display.length} chars — exceeds the ${cfg.maxOpLen}-char limit; cannot be safely auto-judged)\n\nAllow anyway?`,
+        display,
+        `exceeds the ${cfg.maxOpLen}-char limit; cannot be safely auto-judged (${display.length} chars)`,
         `confirmed by user (long command, ${display.length} chars)`,
         `command too long to classify (${display.length} chars)`,
       );
@@ -665,7 +715,8 @@ export default function toolGuard(pi: ExtensionAPI) {
         const mutate = isLikelyMutating(display);
         return await confirmOrDeny(
           "tool-guard: secret path touched",
-          `${display}\n(${writableHit.reason}; judge: ${verdict.reason}${verdict.userAsked ? "; user asked" : ""})\n\nAllow?`,
+          display,
+          `${writableHit.reason}; judge: ${verdict.reason}${verdict.userAsked ? "; user asked" : ""}`,
           `confirmed by user (${writableHit.reason})`,
           `${writableHit.reason}${mutate ? ", mutating command" : ""} (${verdict.reason})`,
         );
@@ -681,7 +732,8 @@ export default function toolGuard(pi: ExtensionAPI) {
       }
       return await confirmOrDeny(
         "tool-guard: modify sensitive file",
-        `${display}\n(${fileHit})\n\nAllow?`,
+        display,
+        fileHit,
         `confirmed by user (${fileHit})`,
         `${fileHit} write`,
       );
@@ -707,7 +759,8 @@ export default function toolGuard(pi: ExtensionAPI) {
     }
     const ok = await confirmOrDeny(
       "tool-guard: needs review",
-      `${display}\n\n${verdict.reason}\n\nAllow anyway?`,
+      display,
+      verdict.reason,
       "confirmed by user",
       verdict.reason,
     );
