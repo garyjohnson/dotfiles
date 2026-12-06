@@ -12,7 +12,16 @@
  *                          confirm dialog); mutating touches get a confirm
  *                          dialog too, with scarier text. No silent denials
  *                          where a dialog is possible. Default: on.
- *   3. Everything else gets one cheap System One
+ *   3. codemode is judged at the boundary. When a script (the `codemode` tool)
+ *      is about to run, the guard classifies the script text itself and shows
+ *      ONE Allow / Block / View full script dialog. Calls the script makes
+ *      through `ctx.executeTool()` (parentToolCallId set) are NOT guarded at
+ *      all — they run freely once the script is approved. Scripts that build
+ *      or fetch code at runtime are covered by the judge's `runs_unseen_code`
+ *      flag, since the script shape makes that inferable. The one hard block
+ *      at this boundary is tool-guard's own source and decision log; use
+ *      /guard disable to edit the guard. Default: on.
+ *   4. Everything else gets one cheap System One
  *      classification (default: clef-flash, ~$0.04/1M):
  *        destructive, irreversible, exfiltrates, system_change,
  *        runs_unseen_code (bools)
@@ -21,11 +30,11 @@
  *      - any flag -> confirm; declined -> deny. No silent denials.
  *      - score mode (config only) -> judge runs and logs, never blocks.
  *      - strict mode (config only) -> deny without asking.
- *      - non-interactive / nested (codemode) -> deny (no dialog possible).
- *   4. Commands over maxOpLen chars are NOT truncated-then-judged (a dangerous
+ *      - non-interactive / strict mode -> deny (no dialog possible).
+ *   5. Commands over maxOpLen chars are NOT truncated-then-judged (a dangerous
  *      tail past the cap could hide). They are rejected as a fast local decision
  *      and the user decides via the confirm dialog.
- *   5. Optional explanation-only escalation: when a flagged risk matches
+ *   6. Optional explanation-only escalation: when a flagged risk matches
  *      escalateOn, a heavier model (escalateTo) describes what the command does
  *      in the confirm dialog. It never authorizes — only explains. Off by
  *      default; set escalateTo in config.json to enable.
@@ -229,6 +238,13 @@ function isLikelyMutating(command: string): boolean {
   return /\b(rm|mv|cp|mkdir|rmdir|ln|chmod|chown|chgrp|tee|truncate|install|rsync|dd|shred|sed)\b/.test(stripped);
 }
 
+/** Path-like words in a codemode script, for the script-text self-protection
+ *  check. Scanned statically — the script never runs to produce them. */
+function selfSourcePaths(code: string): string[] {
+  const words = shellWords(code).map((w) => w.replace(/[;|&"'>()\[\]{},=+]+$/, ""));
+  return words.filter((w) => w.includes("/") || w.includes("."));
+}
+
 // ── Layer 2: secret-path detection ─────────────────────────────────────────
 
 const HOME = os.homedir();
@@ -311,6 +327,12 @@ function describe(event: ToolCallEvent): { tool: string; display: string; path?:
     if (tool === "read") {
       const p = String(input.path ?? "");
       return { tool, display: `${tool} ${p}`, path: p, judgeOp: `${tool} ${p}` };
+    }
+    if (tool === "codemode") {
+      // The script is the operation: the judge sees the code the script runs,
+      // including any literal bash commands, paths, and write contents in it.
+      const code = String((input as { code?: unknown }).code ?? "");
+      return { tool, display: code, judgeOp: code };
     }
   }
   return { tool: "", display: "", judgeOp: "" };
@@ -437,7 +459,9 @@ async function judgeAsk(
       cwd: ctx.cwd,
       tool,
       operation: display.slice(0, cfg.maxOpLen),
-      nested: nested ? "issued by a script, not typed by the user" : "direct",
+      nested: nested
+        ? "a script; the guard reviews the script, not its individual calls"
+        : "direct",
       userRequest: cfg.userIntentDetection && lastUserText ? lastUserText : undefined,
       earlierRequests: cfg.userIntentDetection && recentRequests.length > 1
         ? recentRequests.slice(1).join(" || ")
@@ -581,17 +605,24 @@ export default function toolGuard(pi: ExtensionAPI) {
     if (!cfg.enabled) return; // /guard disable = full pass-through, no logging
 
     const { tool, display, path: filePath, judgeOp } = describe(event);
-    if (!tool || !["bash", "powershell", "edit", "write", "read"].includes(tool)) return;
     const nested = Boolean(event.parentToolCallId);
+    // Child calls (a codemode script's `ctx.executeTool()` calls, and anything
+    // they spawn) are NOT guarded. The guard reviews a script at the codemode
+    // boundary instead: one evaluation, one Allow / Block. Once the script is
+    // approved its calls must run, so nothing here may deny them — a child
+    // denial is silent from the script's view, which is worse than useless.
+    if (nested) return;
+    if (!["bash", "powershell", "edit", "write", "read", "codemode"].includes(tool)) return;
+    const script = tool === "codemode";
     const decide = (decision: string, reason: string, extra?: Record<string, unknown>) =>
       log(cfg, { tool, display: display.slice(0, 200), decision, reason, nested, ...extra });
-    const noDialog = nested || !ctx.hasUI || cfg.judgingOn === "strict";
+    const noDialog = !ctx.hasUI || cfg.judgingOn === "strict";
     const deny = (why: string, extra?: Record<string, unknown>) => {
       decide("deny", why, extra);
       return { block: true, reason: `tool-guard: ${why}` };
     };
-    // Confirm with Allow / Block, plus a scrollable "View full command" option
-    // when the command is too long to show inline (the select header word-wraps
+    // Confirm with Allow / Block, plus a scrollable "View full ..." option when
+    // the operation is too long to show inline (the select header word-wraps
     // with no height cap, so a long command pushes the buttons off-screen). The
     // editor is view-only here — its submitted text is ignored; Esc or Enter
     // closes it and returns to the select. `previewCommand` (module scope)
@@ -604,20 +635,25 @@ export default function toolGuard(pi: ExtensionAPI) {
       denyReason: string,
     ): Promise<unknown> => {
       if (noDialog) {
-        return deny(`${denyReason} (no dialog possible: ${nested ? "script-issued" : !ctx.hasUI ? "non-interactive" : "strict mode"})`);
+        return deny(`${denyReason} (no dialog possible: ${!ctx.hasUI ? "non-interactive" : "strict mode"})`);
       }
       const { text: preview, truncated } = previewCommand(display);
       const header = `${title}\n${preview}${summary ? `\n${summary}` : ""}`;
-      const options = truncated ? ["Allow", "Block", "View full command"] : ["Allow", "Block"];
+      const options = truncated
+        ? ["Allow", "Block", script ? "View full script" : "View full command"]
+        : ["Allow", "Block"];
       for (;;) {
-        const choice = await ctx.ui.select(header, options);
+        const choice = await ctx.ui.select(header, options, { blockedKind: "permission" });
         if (choice === "Allow") {
           decide("allow", "confirmed by user");
           decide("allow", allowReason);
           return;
         }
-        if (choice === "View full command") {
-          await ctx.ui.editor("tool-guard — full command (Esc or Enter to return)", display);
+        if (choice === "View full script" || choice === "View full command") {
+          await ctx.ui.editor(
+            `tool-guard — full ${script ? "script" : "command"} (Esc or Enter to return)`,
+            display,
+          );
           continue;
         }
         // "Block", cancel (undefined), or timeout → deny
@@ -638,6 +674,39 @@ export default function toolGuard(pi: ExtensionAPI) {
         return;
       }
       return deny(`${tool} targeting tool-guard's decision log is not allowed`);
+    }
+    // codemode: judge the script, not its calls. Script text is scanned for the
+    // guard's own source and decision log, so the hard block needs no execution:
+    // a path computed at runtime is covered by runs_unseen_code in the dialog.
+    if (script) {
+      if (selfSourcePaths(display).some((w) => selfSourceTarget(w))) {
+        return deny("script targeting tool-guard's own source is not allowed (use /guard disable to edit the guard)");
+      }
+      if (selfSourcePaths(display).some((w) => logPathTarget(w, cfg.logPath))) {
+        return deny("script targeting tool-guard's decision log is not allowed (use /guard disable to edit the guard)");
+      }
+      let verdict: JudgeVerdict;
+      try {
+        verdict = await judgeAsk(ctx, cfg, tool, judgeOp, false);
+      } catch (err) {
+        verdict = { risky: true, reason: `guard error: ${String(err)}` };
+      }
+      decide("classified", `codemode script: ${verdict.reason}`, { cost: verdict.cost });
+      if (cfg.judgingOn === "score") {
+        decide("score", "score mode — no block");
+        return;
+      }
+      if (!verdict.risky) {
+        decide("allow", verdict.reason);
+        return;
+      }
+      return await confirmOrDeny(
+        "tool-guard: review this codemode script",
+        display,
+        `${verdict.reason}\n(its tool calls run without further checks once allowed)`,
+        "confirmed by user (codemode script)",
+        verdict.reason,
+      );
     }
     if (tool === "bash" || tool === "powershell") {
       const words = shellWords(display).map((w) => w.replace(/[;|&\">')\]]+$/, ""));
