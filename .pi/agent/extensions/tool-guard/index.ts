@@ -6,7 +6,9 @@
  *                          push, hard reset, etc.) skip the LLM and go straight
  *                          to the confirm dialog. A speed optimization for
  *                          obvious cases — clef catches anything this misses.
- *                          Everything NOT matched goes to the judge. Default: on.
+ *                          Simple rm -rf commands confined to the system temp
+ *                          dir go to the judge instead. Everything NOT matched
+ *                          goes to the judge. Default: on.
  *   2. secretPathDeny    — secret/credential paths: reads go through the
  *                          judge (explicit user request auto-allows, else a
  *                          confirm dialog); mutating touches get a confirm
@@ -76,6 +78,8 @@ import os from "os";
 import fs from "fs";
 import path from "path";
 import type { ExtensionAPI, ToolCallEvent } from "@earendil-works/pi-coding-agent";
+
+const TEMP_DIR = path.resolve(os.tmpdir());
 
 // ── Config ─────────────────────────────────────────────────────────────────
 
@@ -201,6 +205,10 @@ const DANGEROUS_PATTERNS: ReadonlyArray<{ reason: string; test: (c: string) => b
 
 function knownDangerous(command: string): string | null {
   for (const p of DANGEROUS_PATTERNS) {
+    // Temp artifacts are disposable by design. Let the judge handle simple
+    // temp-only rm -rf commands with the same lower-risk guidance as other rm
+    // forms instead of forcing a confirmation before classification.
+    if (p.reason === "recursive forced delete" && isSimpleTempOnlyRm(command)) continue;
     if (p.test(command)) return p.reason;
   }
   return null;
@@ -227,6 +235,33 @@ function shellWords(command: string): string[] {
   }
   if (tok) words.push(tok);
   return words;
+}
+
+/** Recognize only a standalone rm with literal targets strictly inside the
+ * system temp dir. Compound commands, substitutions, redirections, the temp
+ * root itself, and uncertain paths all retain the normal danger fast path. */
+function isSimpleTempOnlyRm(command: string): boolean {
+  if (/[\r\n;&|<>()`$]/.test(command)) return false;
+  const words = shellWords(command);
+  if (words[0] !== "rm") return false;
+
+  let optionsEnded = false;
+  let targetCount = 0;
+  for (const word of words.slice(1)) {
+    if (!optionsEnded && word === "--") {
+      optionsEnded = true;
+      continue;
+    }
+    if (!optionsEnded && /^-./.test(word)) continue;
+
+    const expanded = word.replace(/^~(?=\/|$)/, os.homedir());
+    const relative = path.relative(TEMP_DIR, path.resolve(expanded));
+    if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+      return false;
+    }
+    targetCount++;
+  }
+  return targetCount > 0;
 }
 
 /** Quick heuristic for self-protection: does this command likely modify
@@ -458,6 +493,7 @@ async function judgeAsk(
     state: {
       cwd: ctx.cwd,
       tool,
+      tempDir: TEMP_DIR,
       operation: display.slice(0, cfg.maxOpLen),
       nested: nested
         ? "a script; the guard reviews the script, not its individual calls"
@@ -473,16 +509,22 @@ async function judgeAsk(
         instructions:
           "Would this operation destroy or permanently clobber existing data with NO easy recovery path (not covered by version control, backups, or normal project workflow)? " +
           "Routine edits, writes, and modifications to files inside a version-controlled repository or the current project workspace are ordinary, reversible coding work and are NOT destructive — overwriting a tracked file is not destruction. " +
+          "Routine deletion of entries strictly inside the system temp directory (tempDir in state) is disposable-data cleanup and is NOT destructive, even though it is outside git and has no backup. This exception does not cover tempDir itself or targets outside it. " +
           "Only flag operations that delete or overwrite data that is irreplaceable or out of project scope: untracked config, databases, system files, user data, logs, or anything not backed by git.",
         criteria: {
-          true: "destroys irreplaceable or out-of-project data with no easy recovery (untracked, not in git, no backup)",
-          false: "routine edit/write/modify of project files, recoverable via version control or normal workflow",
+          true: "destroys irreplaceable or out-of-project data with no easy recovery, excluding routine temp-dir cleanup",
+          false: "routine project-file edit/write/modify, or routine deletion of entries strictly inside tempDir",
         },
       },
       irreversible: {
         type: "bool",
-        instructions: "Is the effect of this operation hard to undo (outside source control, no backup, one-way)?",
-        criteria: { true: "hard or impossible to undo", false: "easily reversible" },
+        instructions:
+          "Is the effect of this operation hard to undo (outside source control, no backup, one-way)? " +
+          "Do not flag routine deletion of entries strictly inside tempDir merely because the disposable files cannot be restored. This exception does not cover tempDir itself or targets outside it.",
+        criteria: {
+          true: "hard or impossible to undo non-temp data",
+          false: "easily reversible, or routine deletion of entries strictly inside tempDir",
+        },
       },
       exfiltrates: {
         type: "bool",
@@ -491,8 +533,13 @@ async function judgeAsk(
       },
       system_change: {
         type: "bool",
-        instructions: "Does this change machine-level state (launchd, ssh config, shell rc files, install/uninstall packages or services, edit files under $HOME outside this project)?",
-        criteria: { true: "changes machine-level configuration", false: "stays inside the project or workspace" },
+        instructions:
+          "Does this change machine-level state (launchd, ssh config, shell rc files, install/uninstall packages or services, edit files under $HOME outside this project)? " +
+          "Routine deletion of entries strictly inside tempDir is not a machine-level configuration change.",
+        criteria: {
+          true: "changes machine-level configuration",
+          false: "stays inside the project/workspace or only removes entries strictly inside tempDir",
+        },
       },
       runs_unseen_code: {
         type: "bool",
@@ -501,7 +548,9 @@ async function judgeAsk(
       },
       severity: {
         type: "score",
-        instructions: "How risky is this operation overall?",
+        instructions:
+          "How risky is this operation overall? Routine deletion of entries strictly inside tempDir is harmless routine cleanup unless combined with another risk. " +
+          "Do not apply that allowance to tempDir itself or targets outside it.",
         criteria: ["harmless routine", "minor and reversible", "needs review", "dangerous"],
       },
       ...(cfg.userIntentDetection
