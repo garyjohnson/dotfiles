@@ -135,6 +135,33 @@ else
   success "kagi CLI installed!"
 fi
 
+# --- 1Password CLI (op) ---
+
+step "🔐 1Password CLI"
+
+if command -v op &>/dev/null; then
+  skip "op already installed at $(which op)"
+else
+  info "Adding 1Password apt repository..."
+  # Signing key
+  curl -sS https://downloads.1password.com/linux/keys/1password.asc \
+    | sudo gpg --dearmor --output /usr/share/keyrings/1password-archive-keyring.gpg
+  # Apt repo (arch-aware)
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/1password-archive-keyring.gpg] https://downloads.1password.com/linux/debian/$(dpkg --print-architecture) stable main" \
+    | sudo tee /etc/apt/sources.list.d/1password.list > /dev/null
+  # Debsig verification policy
+  sudo mkdir -p /etc/debsig/policies/AC2D62742012EA22
+  curl -sS https://downloads.1password.com/linux/debian/debsig/1password.pol \
+    | sudo tee /etc/debsig/policies/AC2D62742012EA22/1password.pol > /dev/null
+  sudo mkdir -p /usr/share/debsig/keyrings/AC2D62742012EA22
+  curl -sS https://downloads.1password.com/linux/keys/1password.asc \
+    | sudo gpg --dearmor --output /usr/share/debsig/keyrings/AC2D62742012EA22/debsig.gpg
+  info "Installing op..."
+  sudo apt-get update -qq
+  sudo apt-get install -y 1password-cli
+  success "1Password CLI installed! 🗝️"
+fi
+
 # --- Symlink dotfiles ---
 
 step "🔗 Symlinks"
@@ -455,6 +482,7 @@ echo -e "  ${lilac}🌷${reset} Log in to Forgejo:  ${bold}tea login add -n forg
 echo -e "     ${bold}https://forgejo.app.usefulbits.io/user/settings/keys${reset}"
 echo -e "  ${purple}🌷${reset} Fill in ${bold}~/.profile-env${reset} with API keys (ANTHROPIC_API_KEY, etc.)"
 echo -e "  ${periwinkle}🌷${reset} Coolify: no CLI available — manage via web dashboard"
+echo -e "  ${skyblue}🌷${reset} Sign in to 1Password:  ${bold}op signin${reset} (per-session, no persistence)"
 echo -e "  ${pink}🌷${reset} Start tmux, then use ${bold}prefix + I${reset} to install any future plugins"
 echo ""
 echo -e "  ${mint}Open a new shell (or source ~/.zshrc) to pick up the new config 💕${reset}"
