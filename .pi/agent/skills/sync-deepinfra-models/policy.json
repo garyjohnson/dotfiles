@@ -1,0 +1,42 @@
+{
+  "top_n": 10,
+  "benchmarks": [
+    "frontiercode-2-0",
+    "terminalbench-4-1"
+  ],
+  "min_raw_capability_for_value": 10.0,
+  "min_context": 32000,
+  "max_output_tokens": 131072,
+  "prompt_cache_short_seconds": 300,
+  "default_model": "best-capability-in-value",
+  "manual_keep": [
+    "zai-org/GLM-5.2"
+  ],
+  "quant_weights": {
+    "native": 1.0,
+    "upcast": 1.0,
+    "converted_fp8": 0.95,
+    "converted_fp4": 0.85,
+    "unknown": 1.0
+  },
+  "model_aliases": {
+    "tencent/Hy4": "tencent-hy4"
+  },
+  "fidelity_overrides": {
+    "moonshotai/Kimi-K3.1-Pro": {
+      "kind": "unknown",
+      "detail": "endpoint precision undisclosed; native MXFP4 release",
+      "source": "https://huggingface.co/moonshotai/Kimi-K3.1-Pro"
+    },
+    "XiaomiMiMo/MiMo-V2.6-Pro": {
+      "kind": "native",
+      "detail": "native FP8 compute / MXFP4 storage",
+      "source": "https://recipes.vllm.ai/XiaomiMiMo/MiMo-V2.6-Pro-RL"
+    },
+    "XiaomiMiMo/MiMo-V2.6-Flash": {
+      "kind": "native",
+      "detail": "native FP8 compute / MXFP4 storage",
+      "source": "https://docs.sglang.io/cookbook/autoregressive/Xiaomi/MiMo-V2.6"
+    }
+  }
+}
