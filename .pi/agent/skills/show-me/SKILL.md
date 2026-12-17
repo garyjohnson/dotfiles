@@ -3,6 +3,7 @@ name: show-me
 description: >-
   Open files in Vim (nvim) in new Herdr tabs when the user says "show me",
   "show me the code", "show me that file", "open X in vim", or similar.
+  Obsidian vault notes instead open in the Obsidian app on a desktop.
   Resolves function names, class names, and symbols to file + line via ripgrep.
   Opens multiple tabs for multiple files. Requires HERDR_ENV=1.
 ---
@@ -24,6 +25,38 @@ Trigger when the user asks to see code or files — phrases like:
 
 If `HERDR_ENV` is not `1`, say you can't open Herdr tabs and just show the code
 inline instead.
+
+## Obsidian notes go to Obsidian, not nvim
+
+If the target is a note in the Obsidian vault (default
+`~/repositories/obsidian-notes`) **and** this is a desktop environment, open it
+in the Obsidian app. Don't open a markdown file there in nvim — Obsidian is what
+renders headings, callouts, links and Bases tables.
+
+Desktop check: `[[ $(uname) == Darwin ]] || [ -n "$DISPLAY" ]` (skip it on a
+headless Linux box, where nvim in Herdr is the right answer).
+
+Build a `vault=`/`file=` URI from the vault's registered name rather than
+hardcoding it:
+
+```bash
+VAULT_DIR="$HOME/repositories/obsidian-notes"
+REL="${1#$VAULT_DIR/}"           # path relative to the vault root
+REL="${REL%.md}"                  # drop the extension
+VAULT_NAME=$(python3 -c 'import json,os,sys
+v=json.load(open(os.path.expanduser("~/Library/Application Support/obsidian/obsidian.json")))["vaults"]
+for k,d in v.items():
+    if os.path.realpath(d["path"])==os.path.realpath(sys.argv[1]):
+        print(os.path.basename(d["path"])); break' "$VAULT_DIR")
+open "obsidian://open?vault=$VAULT_NAME&file=$(printf %s "$REL" | jq -sRr @uri)"
+```
+
+Quote the `file=` value — vault paths contain spaces and `+`, which a raw URI
+mangles. If the lookup finds no vault name, fall back to
+`vault=obsidian-notes`.
+
+One `open` per note; learning that `obsidian://` can't open several at once is
+not worth an extra flag. Report the note name and path, not the URI.
 
 ## Resolve what to show
 

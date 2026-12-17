@@ -90,7 +90,7 @@ Rule of thumb: **Kagi for search & summaries, Firecrawl for full pages, crawls, 
 Content lives under `Notes/` in topic folders: Homelab, House, Career, Test Double, Gaming, Recipes, Trips, Financial, 3D Printing, Drones, Bike, AI + LLM, Ruby + Rails, Personal, Journal, Daily (`Notes/Daily/YYYY/MM/Www/YYYY-MM-DD.md`), Useful Bits.
 
 Conventions:
-- Plain markdown, no YAML frontmatter on new notes. Some files carry `apple-notes-id` frontmatter from the Apple Notes migration — leave that alone.
+- Plain markdown; YAML frontmatter only where it does something (e.g. the Homelab system notes, which feed Bases rollups). Don't add frontmatter for its own sake. Some files carry `apple-notes-id` frontmatter from the Apple Notes migration — leave that alone.
 - Filename = note title, descriptive, sentence case. Date-prefix only for one-off events/incidents (`2026-11-15 Cert auto-renewal outage (caddy).md`).
 - No `# H1` heading at the top — Obsidian renders the filename as the title. Start with prose.
 - Match the style of neighboring notes; code blocks for commands/config.
@@ -98,6 +98,8 @@ Conventions:
 - It's a git repo — never commit unless asked, and never touch unrelated dirty files.
 
 `Notes/Homelab/IPs.md` is the hostname → IP reference for the homelab; keep it current when host IPs change or are added.
+
+**Homelab notes follow a required format** — one folder per system, a top level note per system with YAML frontmatter (`system`, `kind`, `ip`, `host`, `role`, `setup`, `status`, `ui`) plus Important details / Subnotes / Action log / TODOs. The frontmatter feeds live Obsidian Bases tables in `Notes/Homelab/Homelab.md` and `TODOs.md`, so keep it in sync when IPs or status change. New system notes also need a ⭐ selector added to `.obsidian/snippets/folder-icons.css`. See `agents/HOMELAB_NOTES.md` before creating, editing, or reorganizing anything under `Notes/Homelab/`. The vault also carries a short `AGENTS.md` stub that points here, so OpenWebUI's agents (which write to the vault without going through this repo) pick up the same rules.
 
 ## Obsidian note sync
 
@@ -160,8 +162,15 @@ Before creating CTs, allocating IPs, cloning guests, or deploying services via C
 
 - **Never go looking for credentials.** Don't grep dotfiles, env files, notes, shell history, or keychains hunting for API keys, tokens, or passwords.
 - **Ask instead.** When a task needs a credential, say so and ask where it lives (usually 1Password). The user will point to a specific item or paste it.
-- **Use `op` for 1Password** when given an item: `op read 'op://<vault>/<item>/<field>'` into a shell variable — never echo the value into transcripts, files, or logs.
+- **Use `op run` for 1Password** when given an item — it resolves the secret for one command and nothing lingers in your shell. `op read 'op://<vault>/<item>/<field>'` is the fallback for when `op run` won't fit (e.g. you need the value in a variable). Either way, never echo the value into transcripts, files, or logs.
 - Naming a credential in conversation grants access to that credential only, for that task.
+- **Wrap the command, not the variable.** `~/.profile-env` stores `op://` references (e.g. `SIGNOZ_API_KEY=op://…`), not the secrets. Use `op run` to resolve them for one command. Inside, the child shell expands the variable, so quote it that way:
+
+  ```bash
+  op run -- sh -c 'curl -H "SIGNOZ-API-KEY: $SIGNOZ_API_KEY" …'
+  ```
+
+  Don't write `op run -- curl -H "…: $SIGNOZ_API_KEY"` — your shell expands it to the literal `op://` path before `op run` runs, and you get a 401 that looks like a bad key.
 
 ## Agent conduct: blocked approvals
 
