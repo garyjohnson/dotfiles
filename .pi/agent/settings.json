@@ -4,7 +4,7 @@
   "defaultTools": [
     "+codemode"
   ],
-  "defaultModel": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+  "defaultModel": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
   "theme": "catppuccin-macchiato",
   "packages": [
     "npm:@sherif-fanous/pi-catppuccin",
