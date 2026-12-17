@@ -172,6 +172,12 @@ Before creating CTs, allocating IPs, cloning guests, or deploying services via C
 
   Don't write `op run -- curl -H "…: $SIGNOZ_API_KEY"` — your shell expands it to the literal `op://` path before `op run` runs, and you get a 401 that looks like a bad key.
 
+## Agent conduct: environment variables and 1Password references
+
+- **`~/.profile-env` is already sourced.** It's sourced at login; every bash subprocess inherits its variables. Never re-source it — it's redundant, and sourcing a file full of secrets can trip tool-guards. Just use the variables; verify presence with a masked print (`"${VAR:0:5}..."`), never the whole value.
+- **`op://` values are 1Password references, not secrets.** An env var whose value starts with `op://` resolves through `op read "$VAR"` into a shell variable, or `op run -- <command>` for one-shot injection. Resolve once per script, not once per call — each resolution can prompt the user.
+- **Variable names advertise scope.** `COOLIFY_API_TOKEN_READ_ONLY` is read-only; writes fail with a permissions error. Match the operation to the scope the name promises, and when the scope is insufficient, ask for the right credential — don't hunt for alternates.
+
 ## Agent conduct: blocked approvals
 
 - When an operation is blocked waiting for user approval (Touch ID, keychain, SSH-agent, 1Password prompt) or fails/times out on auth: **stop.** Do not hunt for workaround paths — alternate agent sockets, alternate keys, alternate credentials, retry loops, or environment manipulation.

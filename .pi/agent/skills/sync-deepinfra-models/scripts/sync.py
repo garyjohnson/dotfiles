@@ -103,13 +103,13 @@ def parse_benchmark_records(text: str) -> dict[str, list[dict]]:
 
 
 def env_value(name: str) -> str | None:
-    if os.environ.get(name): return os.environ[name]
-    path = Path.home() / '.profile-env'
-    if not path.exists(): return None
-    for line in path.read_text().splitlines():
-        m = re.match(rf'\s*(?:export\s+)?{re.escape(name)}=(.*)', line)
-        if m: return m.group(1).strip().strip("'\"")
-    return None
+    """Read a credential/config value from the process environment only.
+
+    Never scrape shell rc files, profile env files or shell history for
+    credentials: if a variable is missing, report it and let the operator
+    supply it.
+    """
+    return os.environ.get(name) or None
 
 
 def quant_details(value: Any) -> list[dict]:

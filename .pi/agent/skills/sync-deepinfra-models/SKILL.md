@@ -229,10 +229,12 @@ The second command should show no material add/remove/default/pin changes when r
 
 | Purpose | Source |
 |---|---|
-| DeepInfra API calls / Pi operation | `DEEPINFRA_API_KEY`, normally sourced from `~/.profile-env` |
+| DeepInfra API calls / Pi operation | `DEEPINFRA_API_KEY` |
 | OpenWebUI | `OPENWEBUI_API_KEY`, else documented 1Password item in `scripts/sync.py` |
 | OpenWebUI base URL | `OPENWEBUI_BASE_URL`, default `https://openwebui.app.usefulbits.io` |
-| NTFY (notification step) | `NTFY_SERVER`, `NTFY_TOPIC`, `NTFY_ACCESS_TOKEN` in `~/.profile-env` |
+| NTFY (notification step) | `NTFY_SERVER`, `NTFY_TOPIC`, `NTFY_ACCESS_TOKEN` |
+
+Every value comes from the **process environment** only. The script reads no shell rc file, profile env file or shell history — it expects the variables to already be exported in the shell that runs it. If one is missing it says so and exits; supply it in the calling shell (or let the operator export it) rather than hunting for it.
 
 Ranking and config generation need no model API call and no DeepInfra key. Credentials are never included in generated ranking files or printed config diffs.
 
