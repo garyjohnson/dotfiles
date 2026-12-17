@@ -145,18 +145,19 @@
       },
       "models":         [
           {
-            "id": "deepseek-ai/DeepSeek-V4-Pro-0813",
-            "name": "DeepSeek V4 Pro 0813 (DeepInfra)",
+            "id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            "name": "DeepSeek V4.1 Flash 1017 (DeepInfra)",
             "reasoning": true,
             "input": [
-              "text"
+              "text",
+              "image"
             ],
             "contextWindow": 1048576,
             "maxTokens": 131072,
             "cost": {
-              "input": 1.3,
-              "output": 2.6,
-              "cacheRead": 0.1,
+              "input": 0.098,
+              "output": 0.294,
+              "cacheRead": 0.00294,
               "cacheWrite": 0
             },
             "promptCache": {
@@ -167,8 +168,8 @@
             }
           },
           {
-            "id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-            "name": "DeepSeek V4.1 Flash 1017 (DeepInfra)",
+            "id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "name": "DeepSeek V4.1 Flash 1214 (DeepInfra)",
             "reasoning": true,
             "input": [
               "text",
@@ -230,19 +231,19 @@
             }
           },
           {
-            "id": "Qwen/Qwen3.8-27B",
-            "name": "Qwen3.8 27B (DeepInfra)",
+            "id": "Qwen/Qwen4-35B-A3B",
+            "name": "Qwen4 35B A3B (DeepInfra)",
             "reasoning": true,
             "input": [
               "text",
               "image"
             ],
-            "contextWindow": 262144,
+            "contextWindow": 1048576,
             "maxTokens": 131072,
             "cost": {
-              "input": 0.15,
-              "output": 1.875,
-              "cacheRead": 0.0375,
+              "input": 0.06,
+              "output": 0.36,
+              "cacheRead": 0.003,
               "cacheWrite": 0
             },
             "promptCache": {
@@ -266,6 +267,26 @@
               "input": 0.834,
               "output": 2.501,
               "cacheRead": 0.042,
+              "cacheWrite": 0
+            },
+            "promptCache": {
+              "short": 300
+            }
+          },
+          {
+            "id": "tencent/Hy4-flash",
+            "name": "Hy4 flash (DeepInfra)",
+            "reasoning": true,
+            "input": [
+              "text",
+              "image"
+            ],
+            "contextWindow": 1048576,
+            "maxTokens": 131072,
+            "cost": {
+              "input": 0.07,
+              "output": 0.281,
+              "cacheRead": 0.003,
               "cacheWrite": 0
             },
             "promptCache": {
@@ -303,9 +324,9 @@
             "contextWindow": 1048576,
             "maxTokens": 131072,
             "cost": {
-              "input": 0.285,
-              "output": 0.95,
-              "cacheRead": 0.0285,
+              "input": 0.3,
+              "output": 1.0,
+              "cacheRead": 0.03,
               "cacheWrite": 0
             },
             "promptCache": {

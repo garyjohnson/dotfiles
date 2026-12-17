@@ -37,12 +37,23 @@ class SyncTests(unittest.TestCase):
         self.assertIn('moonshotai/Kimi-K3.1-Pro', {r['hostApiId'] for r in rows})
 
     def test_benchmark_alias_parser(self):
-        source = sync.CACHE / 'aa-frontiercode.html'
-        if not source.exists(): self.skipTest('no cached public benchmark source')
-        rows = sync.parse_benchmark_records(sync.next_flight_text(source.read_text()))
+        frontier = sync.CACHE / 'aa-frontiercode.html'
+        terminal = sync.CACHE / 'aa-terminalbench.html'
+        if not frontier.exists() or not terminal.exists():
+            self.skipTest('no cached public benchmark sources')
+        rows = sync.parse_benchmark_records(
+            sync.next_flight_text(frontier.read_text()),
+            sync.next_flight_text(terminal.read_text()),
+        )
         self.assertIn('tencent-hy4', rows)
         row = rows['tencent-hy4'][0]
         self.assertAlmostEqual(row['frontierCode20'], 0.312183838383838)
+        self.assertAlmostEqual(row['terminalBench41'], 0.378787878787879)
+
+    def test_benchmark_join_requires_both_pages(self):
+        rows = sync.parse_benchmark_records('{"id":"a","slug":"m","score":0.5}')
+        self.assertEqual(rows, {})
+
 
     def test_jsonc_replacement_preserves_comments_and_other_provider(self):
         text = '''{

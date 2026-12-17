@@ -43,6 +43,7 @@
     }
   },
   "enabledModels": [
+    "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1214",
     "deepinfra/moonshotai/Kimi-K3.1-Pro",
     "deepinfra/tencent/Hy4",
     "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017",
@@ -51,10 +52,10 @@
     "deepinfra/XiaomiMiMo/MiMo-V2.6-Flash",
     "deepinfra/zai-org/GLM-5.3-Flash",
     "deepinfra/thinkingmachines/Inkling-2-Small",
-    "deepinfra/deepseek-ai/DeepSeek-V4-Pro-0813",
+    "deepinfra/tencent/Hy4-flash",
+    "deepinfra/Qwen/Qwen4-35B-A3B",
     "deepinfra/MiniMaxAI/MiniMax-M3",
     "deepinfra/thinkingmachines/Inkling-2-Mini",
-    "deepinfra/Qwen/Qwen3.8-27B",
     "deepinfra/zai-org/GLM-5.2",
     "llama.cpp/Qwen3.8-27B-Q4_K_M"
   ],

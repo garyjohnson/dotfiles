@@ -84,7 +84,9 @@ Only active, non-partner DeepInfra text-generation endpoints with tool support, 
 
 - [DeepInfra model list](https://api.deepinfra.com/models/list): exact endpoint id, availability, tags, context, current serving precision, base pricing and discounts.
 - [Artificial Analysis DeepInfra provider data](https://artificialanalysis.ai/providers/deepinfra): exact `hostApiId`, model benchmark scores, provider-specific cost per Intelligence Index task and endpoint performance.
-- [FrontierCode-AA 2.0](https://artificialanalysis.ai/evaluations/frontiercode-2-0) and Terminal-Bench 4.1 fields in the public model data: coding/agentic capability.
+- [FrontierCode-AA 2.0](https://artificialanalysis.ai/evaluations/frontiercode-2-0) and [Terminal-Bench 4.1](https://artificialanalysis.ai/evaluations/terminalbench-4-1): coding/agentic capability, one evaluation page each.
+
+Both benchmark pages serve a per-model score under a **generic `score` key** — not under a benchmark-specific field such as `frontierCode20` — so `scan_eval_rows` names the field when it reads a page. AA previously served both benchmarks in one payload; a comparable capability mean therefore still requires joining the two pages by model id, and a model scored on only one page is `uncovered`, never scored as zero.
 - Explicit `model_aliases` in `policy.json`: models present in benchmark data but absent from DeepInfra's provider-cost dataset. These can enter the capability list, but their provider cost remains unknown and they cannot enter the value list.
 
 Do not use benchmark rows with different versions as interchangeable evidence. Do not assign hypothetical scores from parent models or dated siblings. Never use article sentiment or search-result snippets as a numeric quality score.
@@ -137,11 +139,11 @@ This runs on every normal sync, immediately after the Pi write, and is part of t
 1. Sets the DeepInfra connection's `model_ids` to the selected union via `/openai/config/update`.
 2. Round-trips and updates `/api/v1/configs/models`:
    - `DEFAULT_MODELS`: balanced default
-   - `DEFAULT_PINNED_MODELS`: balanced union of each list's top three (five unique models in the usual case), ordered by adjusted capability
+   - `DEFAULT_PINNED_MODELS`: balanced union of each list's top three (usually five unique models; six when the lists do not overlap), ordered by adjusted capability
    - `MODEL_ORDER_LIST`: managed DeepInfra models first, then the entire pre-existing order of every other model
    - preserves model metadata and params
 
-The balanced pin policy includes both capability and value leaders; it does not blindly omit the best cheap model merely because it ranks sixth on raw capability. `balanced_pins` handles deduplication. The normal five are Kimi K3.1 Pro, Hy4, DeepSeek V4.1 Flash 1017, MiMo V2.6 Pro and MiMo V2.6 Flash.
+The balanced pin policy includes both capability and value leaders; it does not blindly omit the best cheap model merely because it ranks sixth on raw capability. `balanced_pins` deduplicates the union of each list's top three and is **not** truncated to a fixed count — a hard cap dropped whichever model sorted lowest by adjusted capability, which is normally the cheap value leader. The union is currently Kimi K3.1 Pro, DeepSeek V4.1 Flash 1214, Hy4, MiMo V2.6 Pro, MiMo V2.6 Flash and Hy4-flash.
 
 The approved diff always includes the pin set, so the operator sees exactly which models become pinned before answering the Y/N prompt.
 

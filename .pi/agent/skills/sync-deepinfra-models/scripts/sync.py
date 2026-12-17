@@ -22,6 +22,7 @@ DEEPINFRA_URL = 'https://api.deepinfra.com/models/list'
 PLAN_SCHEMA = 'sync-deepinfra-models/plan/v1'
 AA_PROVIDER_URL = 'https://artificialanalysis.ai/providers/deepinfra'
 AA_FRONTIER_URL = 'https://artificialanalysis.ai/evaluations/frontiercode-2-0'
+AA_TERMINAL_URL = 'https://artificialanalysis.ai/evaluations/terminalbench-4-1'
 
 
 def log(s: str) -> None: print(s)
@@ -49,6 +50,15 @@ def fetch(url: str, cache_name: str, *, offline: bool, refresh: bool) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
     return text
+
+
+def try_fetch(url: str, cache_name: str, *, offline: bool, refresh: bool) -> str | None:
+    """Fetch a source that is useful but not required for a catalog."""
+    try:
+        return fetch(url, cache_name, offline=offline, refresh=refresh)
+    except SystemExit:
+        warn(f'{url} unavailable; continuing without it')
+        return None
 
 
 def next_flight_text(html: str) -> str:
@@ -84,9 +94,16 @@ def parse_provider_records(text: str) -> list[dict]:
     return records
 
 
-def parse_benchmark_records(text: str) -> dict[str, list[dict]]:
-    records: dict[str, list[dict]] = {}
+def scan_eval_rows(text: str, field: str) -> dict[str, dict[str, dict]]:
+    """Extract per-model scores from one public AA evaluation payload.
+
+    AA serves the score for the evaluation a page is about under a generic
+    `score` field (alongside `intelligenceIndex`), not under a
+    benchmark-specific key, so the caller names the field it wants it read as.
+    Returns slug -> {model id: row}.
+    """
     decoder = json.JSONDecoder()
+    rows: dict[str, dict[str, dict]] = {}
     for match in re.finditer(r'"slug":"([a-z0-9.\-]+)"', text):
         slug = match.group(1)
         start = text.rfind('{"id":', 0, match.start())
@@ -96,10 +113,40 @@ def parse_benchmark_records(text: str) -> dict[str, list[dict]]:
         except json.JSONDecodeError:
             continue
         if obj.get('slug') != slug: continue
-        if 'frontierCode20' not in obj or 'terminalBench41' not in obj: continue
-        if slug not in records: records[slug] = []
-        if not any(x.get('id') == obj.get('id') for x in records[slug]): records[slug].append(obj)
-    return records
+        value = obj.get('score')
+        if not isinstance(value, (int, float)): continue
+        rows.setdefault(slug, {}).setdefault(obj.get('id'), {
+            'id': obj.get('id'), 'slug': slug, 'effort': obj.get('effort'), field: value,
+        })
+    return rows
+
+
+def parse_benchmark_records(frontier_text: str, terminal_text: str | None = None) -> dict[str, list[dict]]:
+    """Join FrontierCode-AA 2.0 and Terminal-Bench 4.1 scores per model.
+
+    AA now splits what used to be a single combined benchmark payload across
+    two evaluation pages. A comparable capability mean needs *both* scores, so
+    models present on only one page are dropped rather than scored as zero.
+    """
+    if terminal_text is None:
+        return {}
+    frontier = scan_eval_rows(frontier_text, 'frontierCode20')
+    terminal = scan_eval_rows(terminal_text, 'terminalBench41')
+    joined: dict[str, list[dict]] = {}
+    for slug in sorted(set(frontier) & set(terminal)):
+        frows, trows = frontier[slug], terminal[slug]
+        for model_id in sorted(set(frows) & set(trows)):
+            row = dict(frows[model_id])
+            row['terminalBench41'] = trows[model_id]['terminalBench41']
+            joined.setdefault(slug, []).append(row)
+        if not joined.get(slug):
+            # Same slug released under different row ids: fall back to a
+            # one-to-one pairing only, never a cross-product of variants.
+            if len(frows) == 1 and len(trows) == 1:
+                row = dict(next(iter(frows.values())))
+                row['terminalBench41'] = next(iter(trows.values()))['terminalBench41']
+                joined[slug] = [row]
+    return joined
 
 
 def env_value(name: str) -> str | None:
@@ -202,8 +249,14 @@ def candidates(policy: dict, offline: bool, refresh: bool) -> tuple[list[dict], 
     catalog = {m['model_name']: m for m in catalog_list}
     provider_html = fetch(AA_PROVIDER_URL, 'aa-deepinfra.html', offline=offline, refresh=refresh)
     benchmark_html = fetch(AA_FRONTIER_URL, 'aa-frontiercode.html', offline=offline, refresh=refresh)
+    terminal_html = try_fetch(AA_TERMINAL_URL, 'aa-terminalbench.html', offline=offline, refresh=refresh)
     providers = parse_provider_records(next_flight_text(provider_html))
-    benchmark = parse_benchmark_records(next_flight_text(benchmark_html))
+    benchmark = parse_benchmark_records(
+        next_flight_text(benchmark_html),
+        next_flight_text(terminal_html) if terminal_html else None,
+    )
+    if terminal_html is None:
+        warn('Terminal-Bench 4.1 source missing; benchmark aliases cannot resolve')
     aliases = policy.get('model_aliases', {})
     by_id: dict[str, list[dict]] = {}
     for obj in providers:
@@ -233,7 +286,10 @@ def candidates(policy: dict, offline: bool, refresh: bool) -> tuple[list[dict], 
         choices = benchmark.get(aliases[mid], [])
         choices = [x for x in choices if isinstance(x.get('frontierCode20'), (int, float)) and isinstance(x.get('terminalBench41'), (int, float))]
         if not choices: continue
-        obj = max(choices, key=lambda x: (x['frontierCode20'] + x['terminalBench41'], 1 if (x.get('effort') or {}).get('slug') == 'max' else 0))
+        obj = max(choices, key=lambda x: (
+            x['frontierCode20'] + x['terminalBench41'],
+            1 if isinstance(x.get('effort'), dict) and x['effort'].get('slug') == 'max' else 0,
+        ))
         raw = (obj['frontierCode20'] + obj['terminalBench41']) * 50
         scored.append(make_record(mid, catalog[mid], raw, None, policy, offline, refresh))
 
@@ -486,6 +542,14 @@ def owui_call(base: str, token: str, path: str, data: dict | None = None) -> dic
 
 
 def balanced_pins(capability: list[dict], values: list[dict], each: int = 3) -> list[dict]:
+    """Balanced pin set: the top `each` of both lists, deduplicated.
+
+    Both lists are unioned in full (at most 2 x `each` models) rather than
+    truncated to a fixed count. A hard cap discarded whichever model ranked
+    lowest on adjusted capability, which is usually the cheap value leader --
+    the one model the balanced policy exists to keep. Overlap normally makes
+    the union five models or fewer anyway.
+    """
     by_id = {}
     for record in capability[:each] + values[:each]: by_id.setdefault(record['id'], record)
     return sorted(by_id.values(), key=lambda r: (-r['adjusted'], r['id']))
@@ -523,7 +587,7 @@ def plan_openwebui(selected: list[dict], default: dict, *, pins: list[dict] | No
     current = (configs.get(str(idx)) or {}).get('model_ids') or []
     before = owui_call(base, token, '/api/v1/configs/models')
     pin_records = pins if pins is not None else [{'id': mid, 'adjusted': r['adjusted']} for mid, r in zip(ids, sorted(selected, key=lambda r: (-r['adjusted'], r['id'])))]
-    pins = [r['id'] for r in pin_records[:5]]
+    pins = [r['id'] for r in pin_records]
     old_order = before.get('MODEL_ORDER_LIST') or []
     model_order = merge_model_order(old_order, ids, default['id'])
     added = sorted(set(ids) - set(current)); removed = sorted(set(current) - set(ids))
