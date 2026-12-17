@@ -30,6 +30,9 @@
  *        + severity score ['harmless routine'|'minor'|'needs review'|'dangerous']
  *        + user_asked (does the user's own request call for this?)
  *      - any flag -> confirm; declined -> deny. No silent denials.
+ *      - harmless + the user explicitly asked -> allow without a dialog, even
+ *        on a secret path ("<reason>; judge: harmless; user asked" used to
+ *        still prompt). A flagged verdict always confirms.
  *      - score mode (config only) -> judge runs and logs, never blocks.
  *      - strict mode (config only) -> deny without asking.
  *      - non-interactive / strict mode -> deny (no dialog possible).
@@ -418,6 +421,13 @@ const FLAG_LABELS: Record<string, string> = {
 };
 
 type ExtensionCtx = Parameters<NonNullable<Parameters<ExtensionAPI["on"]>[1]>>[1];
+
+/** A judgement that found nothing wrong AND matched the user's own request is
+ *  ordinary work the user asked for: no dialog. Anything with a flag still
+ *  confirms — "harmless" only counts when the judge raised no flag at all. */
+function harmlessAndAsked(verdict: JudgeVerdict): boolean {
+  return !verdict.risky && Boolean(verdict.userAsked);
+}
 
 /** Explanation-only escalation: a heavier model describes what a flagged
  *  command concretely does. It never authorizes — it only returns text that
@@ -857,6 +867,10 @@ export default function toolGuard(pi: ExtensionAPI) {
           decide("score", "score mode — no block");
           return;
         }
+        if (harmlessAndAsked(verdict)) {
+          decide("allow", `${writableHit.reason}; judge: harmless; user asked`);
+          return;
+        }
         const mutate = isLikelyMutating(display);
         return await confirmOrDeny(
           "tool-guard: secret path touched",
@@ -871,16 +885,27 @@ export default function toolGuard(pi: ExtensionAPI) {
     // file tools: secret-path check
     const fileHit = filePath ? secretCheck(filePath) : null;
     if (fileHit && (tool === "edit" || tool === "write")) {
+      let verdict: JudgeVerdict;
+      try {
+        verdict = await judgeAsk(ctx, cfg, tool, judgeOp, nested);
+      } catch (err) {
+        verdict = { risky: true, reason: `guard error: ${String(err)}` };
+      }
+      decide("classified", `${tool} ${fileHit}: ${verdict.reason}`, { cost: verdict.cost, nested });
       if (cfg.judgingOn === "score") {
         decide("score", `write ${fileHit} — score mode, no block`);
+        return;
+      }
+      if (harmlessAndAsked(verdict)) {
+        decide("allow", `${fileHit}; judge: harmless; user asked`);
         return;
       }
       return await confirmOrDeny(
         "tool-guard: modify sensitive file",
         display,
-        fileHit,
+        `${fileHit}; judge: ${verdict.reason}${verdict.userAsked ? "; user asked" : ""}`,
         `confirmed by user (${fileHit})`,
-        `${fileHit} write`,
+        `${fileHit} write (${verdict.reason})`,
       );
     }
 
