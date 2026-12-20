@@ -18,9 +18,12 @@ This machine uses the **1Password SSH agent** for all SSH keys — private keys 
 op item create \
   --category=ssh_key \
   --title="<Descriptive Name>" \
+  --vault="Private" \
   --ssh-generate-key=ed25519 \
   --tags=<tag1>,<tag2>
 ```
+
+- `--vault="Private"` is required — all SSH keys live in the **Private** vault. Without it `op` picks a default vault (often not Private) and the key ends up somewhere the 1Password SSH agent won't find it.
 
 - `--ssh-generate-key=ed25519` is the key type. Always use `ed25519` unless the user asks for RSA (then `--ssh-generate-key=rsa4096`).
 - `--title` should be descriptive, naming the host/service it's for (e.g. "OpenWebUI SSH Key", "Forgejo CI SSH Key").
