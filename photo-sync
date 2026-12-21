@@ -653,7 +653,7 @@ def check_power(cfg):
         )
     else:
         checks.append(Check("power", True, f"mode={mode}, SleepDisabled={'on' if sleep_disabled else 'off'}"))
-    if not re.search(r"acwake\s+1", out.stdout):
+    if not re.search(r"acwake\s+1", out.stdout) and mode != "off":
         checks.append(
             Check("power acwake", True, "acwake off (won't wake when power returns)", "photo-sync power on", warn=True)
         )
@@ -664,7 +664,7 @@ def check_power(cfg):
                 "auto-login",
                 True,
                 "autoLoginUser not set — a reboot will not run the LaunchAgent until you log in",
-                "set auto-login (System Settings → Users & Groups) or run setup-llm-server-macos-headless.sh's approach",
+                "set auto-login: System Settings → Users & Groups → Automatically log in as…",
                 warn=True,
             )
         )
@@ -721,7 +721,7 @@ def collect_doctor(cfg):
             is_mounted(mount_point(cfg)),
             "mounted" if is_mounted(mount_point(cfg)) else "not mounted (fine if idle; run mounts it)",
             "photo-sync sync",
-            warn=True,
+            warn=not is_mounted(mount_point(cfg)),
         )
     )
     checks.append(check_plist(cfg))
@@ -750,10 +750,9 @@ def collect_doctor(cfg):
     checks.append(
         Check(
             "sync lock",
-            holder is None,
-            f"running pid {holder[0]}" if holder else "free",
+            True,
+            f"running pid {holder[0]} (in progress)" if holder else "free",
             "",
-            warn=holder is not None,
         )
     )
     if is_mounted(mount_point(cfg)) and export_dir(cfg).is_dir():
