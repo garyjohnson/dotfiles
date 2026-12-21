@@ -30,6 +30,7 @@ never overlap.
 ./photos-sync power off      # revert
 ./photos-sync power auto     # toggle SleepDisabled only during sync runs
 ./photos-sync config         # show effective config (password masked)
+./photos-sync fda            # open Full Disk Access pane + copy the python path
 ./photos-sync uninstall      # remove the LaunchAgent (keeps config/state)
 ```
 

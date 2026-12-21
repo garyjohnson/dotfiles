@@ -561,7 +561,7 @@ def check_fda(cfg):
         "Photos access",
         False,
         f"cannot read Photos.sqlite: {out.stdout.strip() or out.stderr.strip()}",
-        f"grant Full Disk Access to {py} in System Settings → Privacy & Security",
+        f"run: photos-sync fda  (grant Full Disk Access to {py})",
     )
 
 
@@ -1402,6 +1402,34 @@ def cmd_config(args):
     return 0
 
 
+def cmd_fda(args):
+    """Open the Full Disk Access pane and copy the osxphotos python path."""
+    py = osxphotos_python()
+    if not py:
+        print(
+            "could not locate the osxphotos Python interpreter — is osxphotos installed?",
+            file=sys.stderr,
+        )
+        return 1
+    print("Full Disk Access cannot be prompted for — grant it in System Settings:\n")
+    print(f"  1. click +, then press Cmd+Shift+G and paste: {py}")
+    print("  2. add the binary and toggle it on\n")
+    if not args.no_open:
+        try:
+            subprocess.run(["/usr/bin/pbcopy"], input=py + "\n", text=True)
+            print("  (path copied to clipboard)")
+        except OSError:
+            pass
+        subprocess.run(
+            [
+                "/usr/bin/open",
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+            ]
+        )
+        print("  (opened System Settings → Privacy & Security → Full Disk Access)")
+    return 0
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # main
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1453,6 +1481,10 @@ def build_parser():
 
     sp = sub.add_parser("config", help="show the effective configuration")
     sp.set_defaults(func=cmd_config)
+
+    sp = sub.add_parser("fda", help="open the Full Disk Access pane for the osxphotos python")
+    sp.add_argument("--no-open", action="store_true", help="just print the path, don't open System Settings")
+    sp.set_defaults(func=cmd_fda)
 
     return p
 
