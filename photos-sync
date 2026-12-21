@@ -719,6 +719,19 @@ def collect_doctor(cfg):
         )
     )
     checks.append(check_plist(cfg))
+    link = LEGACY_BIN_DIR / "photos-sync"
+    link_ok = link.is_symlink() and pathlib.Path(os.path.realpath(link)) == (
+        REPO_DIR / "photos-sync"
+    )
+    checks.append(
+        Check(
+            "PATH symlink",
+            link_ok,
+            str(link) if link_ok else f"{link} missing or points elsewhere",
+            "photos-sync install",
+            warn=not link_ok,
+        )
+    )
     checks.append(
         Check(
             "LaunchAgent loaded",
@@ -1226,6 +1239,17 @@ def cmd_install(args):
     write_plist(cfg)
     print(f"  LaunchAgent plist written to {PLIST_PATH}")
 
+    # symlink onto PATH (~/.local/bin, already on PATH in .zshrc and in the plist)
+    link = LEGACY_BIN_DIR / "photos-sync"
+    try:
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(REPO_DIR / "photos-sync")
+        print(f"  symlinked {link} → {REPO_DIR / 'photos-sync'}")
+    except OSError as exc:
+        print(f"  ⚠ could not create symlink {link}: {exc}", file=sys.stderr)
+
     # clean up legacy install artifacts
     removed = []
     for name in LEGACY_BIN_NAMES:
@@ -1254,7 +1278,8 @@ def cmd_install(args):
     print("\nDone. Check progress with: photos-sync status")
     print("Reminder: grant Full Disk Access to the osxphotos Python binary:")
     py = osxphotos_python()
-    print(f"  {py or '(run: head -1 $(which osxphotos))'}")
+    print(f"  {py or '(run: photos-sync fda)'}")
+    print("  (photos-sync fda opens the pane and copies the path)")
     return 0
 
 
@@ -1264,7 +1289,7 @@ def cmd_uninstall(args):
     if PLIST_PATH.exists():
         PLIST_PATH.unlink()
         print(f"removed {PLIST_PATH}")
-    for name in LEGACY_BIN_NAMES:
+    for name in LEGACY_BIN_NAMES + ("photos-sync",):
         p = LEGACY_BIN_DIR / name
         if p.is_symlink() or p.exists():
             p.unlink()

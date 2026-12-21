@@ -2,8 +2,9 @@
 
 Backs up an Apple Photos library to an SMB share with
 [osxphotos](https://github.com/RhetTbull/osxphotos). One Python file
-(`photos-sync`, stdlib only, `/usr/bin/python3`), run from this repo — no
-`~/.local/bin` install, no pip install.
+(`photos-sync`, stdlib only, `/usr/bin/python3`) in this repo; `install`
+symlinks it to `~/.local/bin/photos-sync` (already on PATH) and installs the
+LaunchAgent.
 
 The export itself is incremental and idempotent (`--update --overwrite
 --alt-copy` + a local export database). Runs are singleton: a kernel `flock`
@@ -34,11 +35,8 @@ never overlap.
 ./photos-sync uninstall      # remove the LaunchAgent (keeps config/state)
 ```
 
-An optional alias in `.zshrc` lets you type `photos-sync` from anywhere:
-
-```bash
-alias photos-sync=~/repositories/dotfiles/photos-sync
-```
+`install` symlinks the repo file to `~/.local/bin/photos-sync`, so
+`photos-sync` works from any shell (no sudo, nothing copied).
 
 ## Config
 
