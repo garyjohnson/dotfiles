@@ -249,6 +249,12 @@ def library_total(cfg, use_cache=True):
         except (OSError, ValueError, KeyError):
             pass
     try:
+        print(
+            "  counting assets in the Photos library (osxphotos query --count, "
+            "can take ~30s)…",
+            file=sys.stderr,
+            flush=True,
+        )
         out = run_cmd(
             [
                 "osxphotos",
@@ -387,9 +393,10 @@ def collect_status(cfg):
     return st
 
 
-def print_status(cfg, st):
-    print(f"photo-sync status  ({st['config']})")
-    print()
+def print_status(cfg, st, header=True):
+    if header:
+        print(f"photo-sync status  ({st['config']})")
+        print()
 
     if st["running"]:
         r = st["running"]
@@ -479,15 +486,18 @@ def cmd_status(args):
         try:
             while True:
                 os.system("clear")
-                print_status(cfg, collect_status(cfg))
+                print(f"photo-sync status  ({CONFIG_FILE})")
+                print()
+                print_status(cfg, collect_status(cfg), header=False)
                 time.sleep(args.interval)
         except KeyboardInterrupt:
             return 0
-    st = collect_status(cfg)
     if args.json:
-        print(json.dumps(st, indent=2, default=str))
+        print(json.dumps(collect_status(cfg), indent=2, default=str))
     else:
-        print_status(cfg, st)
+        print(f"photo-sync status  ({CONFIG_FILE})")
+        print()
+        print_status(cfg, collect_status(cfg), header=False)
     return 0
 
 
