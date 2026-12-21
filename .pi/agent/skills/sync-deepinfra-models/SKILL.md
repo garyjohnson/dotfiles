@@ -1,6 +1,6 @@
 ---
 name: sync-deepinfra-models
-description: Refresh Pi and OpenWebUI with top-ranked DeepInfra agentic-coding models using public coding benchmarks, provider-specific cost data, native-precision preferences, and discounted pricing. Use when the user asks to discover, rank, sync, or scope DeepInfra models, or apply the curated capability/value model lists.
+description: Refresh Pi, OpenWebUI, and OpenHands with top-ranked DeepInfra agentic-coding models using public coding benchmarks, provider-specific cost data, native-precision preferences, and discounted pricing. Prompts which targets to update (pi, openwebui, openhands). Use when the user asks to discover, rank, sync, or scope DeepInfra models, or apply the curated capability/value model lists.
 allowed-tools:
   - Bash(python3 *)
   - Bash(curl *)
@@ -9,20 +9,24 @@ allowed-tools:
 
 # sync-deepinfra-models
 
-Ranks DeepInfra-hosted coding models with **public external benchmarks**, then reconciles **both** Pi and OpenWebUI and sends an ntfy notification. No custom benchmark suite or LLM-authored quality scores are used.
+Ranks DeepInfra-hosted coding models with **public external benchmarks**, then reconciles **Pi, OpenWebUI, and OpenHands** — prompting which targets to update — and sends an ntfy notification. No custom benchmark suite or LLM-authored quality scores are used.
 
 ## Run it, approve the table
 
 One command does the whole job in a fixed sequence:
 
-1. Fetch sources and rank the top 10 capability and top 10 value models.
-2. Print the full table **and** the complete pending diff for every target.
-3. Ask for approval (`[y/N]` at a terminal, or `--plan`/`--apply` when no TTY is attached).
-4. On approval: write Pi `models.json` + `settings.json`, then reconcile OpenWebUI (model ids, default, **pinned models**, model order), then push the ntfy notification.
+1. Ask which targets to update — `pi`, `openwebui`, `openhands` (comma-separated names or numbers; blank/all = all three). Non-interactive runs use `--targets` (or default to all three).
+2. Fetch sources and rank the top 10 capability and top 10 value models.
+3. Print the full table **and** the complete pending diff for every selected target.
+4. Ask for approval (`[y/N]` at a terminal, or `--plan`/`--apply` when no TTY is attached).
+5. On approval: write Pi `models.json` + `settings.json`, reconcile OpenWebUI (model ids, default, **pinned models**, model order), reconcile OpenHands profiles + active settings snapshot, then push the ntfy notification.
 
 ```bash
-# Human at a terminal — full sync is the default. Never add --skip-openwebui or --no-ntfy.
+# Human at a terminal — prompts for targets, then shows the diff and asks to apply.
 python3 ~/.pi/agent/skills/sync-deepinfra-models/scripts/sync.py
+
+# Explicit targets (agent / non-TTY flow):
+python3 ~/.pi/agent/skills/sync-deepinfra-models/scripts/sync.py --plan ~/.cache/sync-deepinfra-models/plan.json --targets pi,openwebui,openhands
 ```
 
 All targets are **planned** before anything is written, so the diff that gets approved is exactly what gets applied. You do not need a separate dry-run pass.
@@ -31,7 +35,9 @@ All targets are **planned** before anything is written, so the diff that gets ap
 
 The script never writes without consent. Which mechanism you use depends on whether a human has a terminal attached.
 
-**Human at a terminal:** run the command plain. It prints the table and pending diff, then asks `Apply these changes? [y/N]`. Nothing is touched until `y`.
+**Human at a terminal:** run the command plain. It first asks `Targets (comma-separated names/numbers or "all") [all]:` (blank = all three), prints the table and pending diff for the selected targets, then asks `Apply these changes? [y/N]`. Nothing is touched until `y`.
+
+**Agent flow:** ask the user which targets to update (pi, openwebui, openhands) and pass `--targets pi,openwebui,openhands` (or the subset they chose). Never guess a target selection.
 
 **Agent, background job, or CI (no TTY):** use the two-step plan/apply flow. The interactive prompt cannot work here, and the script will not fall through to writing — a non-TTY run without consent exits **2** with `Aborted: no changes applied (stdin is not a TTY, so consent could not be asked)`.
 
@@ -45,11 +51,11 @@ python3 ~/.pi/agent/skills/sync-deepinfra-models/scripts/sync.py --plan ~/.cache
 python3 ~/.pi/agent/skills/sync-deepinfra-models/scripts/sync.py --apply ~/.cache/sync-deepinfra-models/plan.json
 ```
 
-The plan file is what the user approved: it holds the literal text destined for `models.json` / `settings.json` and the exact OpenWebUI ids, default and pins. `--apply` never re-queries benchmarks, so an upstream change between plan and apply cannot slip through. It is written mode `0600`, carries no credentials, and refuses (exits 1) if the pending config would embed a literal key — OpenWebUI keys are re-read live at apply time.
+The plan file is what the user approved: it holds the literal text destined for Pi `models.json` / `settings.json`, the exact OpenWebUI ids/default/pins, and the exact OpenHands profile file texts plus the active `settings.json` field patch (OpenHands secrets are never embedded — its settings file is re-read live at apply time). `--apply` never re-queries benchmarks, so an upstream change between plan and apply cannot slip through. It is written mode `0600`, carries no credentials, and refuses (exits 1) if the pending config would embed a literal key — OpenWebUI keys are re-read live at apply time.
 
 Never pass `--yes` as an agent shortcut. It exists for scripted re-runs of an already-approved configuration, and it skips the only gate protecting a shared instance.
 
-OpenWebUI needs `OPENWEBUI_API_KEY` (or the documented 1Password item) and reaches the shared instance at `OPENWEBUI_BASE_URL`. If planning fails, the script warns and applies the Pi portion only — report that, do not silently retry. ntfy is skipped with a warning when `NTFY_SERVER`/`NTFY_TOPIC` are unset.
+OpenWebUI needs `OPENWEBUI_API_KEY` (or the documented 1Password item) and reaches the shared instance at `OPENWEBUI_BASE_URL`. OpenHands is reached over SSH (`openhands` by default; `--openhands-host` / `OPENHANDS_SSH_HOST`) and reads/writes `~/.openhands/profiles` + `~/.openhands/settings.json`. If OpenWebUI or OpenHands planning fails, the script warns and continues with the other selected targets — report that, do not silently retry. ntfy is skipped with a warning when `NTFY_SERVER`/`NTFY_TOPIC` are unset.
 
 `--yes` skips the prompt for scripted re-runs only. Prefer `--plan` / `--apply` in every agent-driven case.
 
@@ -66,11 +72,14 @@ Opt-out flags exist for deliberate partial runs only — never as the routine in
 | `--offline` | Use cached source data; HF metadata gaps become `unknown` |
 | `--refresh` | Refresh all sources, including cached Hugging Face configs |
 | `--top-n N` | Override the policy's ten entries per list |
+| `--targets LIST` | Explicit targets: `pi,openwebui,openhands` (names, numbers 1–3, or `all`) |
 | `--skip-pi` | Do not touch Pi (partial run) |
 | `--skip-openwebui` | Do not touch OpenWebUI (partial run) |
+| `--skip-openhands` | Do not touch OpenHands (partial run) |
 | `--no-ntfy` | Do not send a notification (partial run) |
 | `--pi-models PATH` | Alternate models.json for testing |
 | `--pi-settings PATH` | Alternate settings.json for testing |
+| `--openhands-host HOST` | SSH host for OpenHands (default `openhands` or `OPENHANDS_SSH_HOST`) |
 
 Online runs refresh DeepInfra and Artificial Analysis by default. If a request fails and a cached copy exists, the script warns and uses the cached source. It aborts rather than producing a partial catalog if core parsing fails.
 
@@ -151,6 +160,22 @@ OpenWebUI's default pins affect users who have not customized pins. The script d
 
 If OpenWebUI planning fails (missing key, unreachable host, no DeepInfra connection), the script emits a warning and continues with the Pi portion. Report the warning in your summary — do not re-run silently or claim a full sync.
 
+## OpenHands reconciliation
+
+When `openhands` is a selected target, the script plans profile updates over SSH to the OpenHands VM (default host `openhands`; `--openhands-host` / `OPENHANDS_SSH_HOST`):
+
+1. Reads `~/.openhands/profiles/*.json` and the safe fields of `~/.openhands/settings.json` (`active_profile` + `agent_settings.llm` model/limits/costs/reasoning).
+2. **Updates** every existing profile whose `model` is `deepinfra/<selected id>`:
+   - `max_input_tokens` = DeepInfra `max_tokens` (context window)
+   - `max_output_tokens` = `min(context, policy.max_output_tokens)` — 131072, matching pi's `maxTokens` and avoiding OpenHands's 16384 fallback cap
+   - `input_cost_per_token` / `output_cost_per_token` = pi's effective per-million cost ÷ 1,000,000
+   - `reasoning_effort: null`, `extended_thinking_budget: null` (pi sets `supportsReasoningEffort: false` for DeepInfra)
+   - preserves `provider_connection_id`, auth, cache/retry and other fields.
+3. **Extends** by creating a profile for every selected model that has no existing profile, named after the model basename (e.g. `Hy4.json`, `GLM-5.3-Flash.json`, `DeepSeek-V4.1-Flash-1214.json`), copying the active/`factory-glm53` profile as the template and setting the same fields. Existing profiles for models no longer selected are left untouched (never delete factory profiles).
+4. If `settings.json`'s `active_profile` is one of the updated profiles, patches that same field set in `agent_settings.llm` (preserving encrypted API keys) so `/api/settings` stays in sync. If the active profile changed between plan and apply, the settings patch is skipped with a warning.
+
+Planning is side-effect free; existing profile and settings files are backed up to `<file>.bak` before writing, and new profiles are mode 0600. `--plan` stores the exact profile file texts and the settings field patch (no secret values) and `--apply` replays them verbatim. A failed SSH/planning step warns and continues with the other selected targets.
+
 ## ntfy notification
 
 After a successful apply the script POSTs a one-line summary to `NTFY_SERVER`/`NTFY_TOPIC` (bearer `NTFY_ACCESS_TOKEN` when set). A failure warns but does not roll back config. If `NTFY_SERVER` or `NTFY_TOPIC` is unset the step is skipped — mention that in the summary rather than pretending a notification went out.
@@ -208,7 +233,7 @@ Stale DeepInfra compaction overrides are removed. GLM-5.2 and GLM-5.3 overrides 
 
 ## Backups and validation
 
-Before every write, the previous file is saved beside the target as `<filename>.bak`. The JSONC provider array is revalidated before writing; settings must parse as JSON. Planning is side-effect free: `plan_pi` / `plan_openwebui` compute the full change set and only `commit_pi` / `commit_openwebui` touch disk (or write OpenWebUI), so the table shown in the Y/N prompt is exactly what gets applied. Tests:
+Before every write, the previous file is saved beside the target as `<filename>.bak` (Pi, OpenHands profiles and settings). The JSONC provider array is revalidated before writing; Pi/OpenHands settings must parse as JSON. Planning is side-effect free: `plan_pi` / `plan_openwebui` / `plan_openhands` compute the full change set and only `commit_*` touches disk, SSH or OpenWebUI, so the table shown in the Y/N prompt is exactly what gets applied. Tests:
 
 ```bash
 cd ~/.pi/agent/skills/sync-deepinfra-models
@@ -234,6 +259,7 @@ The second command should show no material add/remove/default/pin changes when r
 | DeepInfra API calls / Pi operation | `DEEPINFRA_API_KEY` |
 | OpenWebUI | `OPENWEBUI_API_KEY`, else documented 1Password item in `scripts/sync.py` |
 | OpenWebUI base URL | `OPENWEBUI_BASE_URL`, default `https://openwebui.app.usefulbits.io` |
+| OpenHands SSH host | `OPENHANDS_SSH_HOST` or `--openhands-host`, default `openhands` (uses existing SSH config; no secret in the skill) |
 | NTFY (notification step) | `NTFY_SERVER`, `NTFY_TOPIC`, `NTFY_ACCESS_TOKEN` |
 
 Every value comes from the **process environment** only. The script reads no shell rc file, profile env file or shell history — it expects the variables to already be exported in the shell that runs it. If one is missing it says so and exits; supply it in the calling shell (or let the operator export it) rather than hunting for it.
@@ -246,5 +272,6 @@ Ranking and config generation need no model API call and no DeepInfra key. Crede
 - `scripts/test_sync.py`: regression tests
 - `policy.json`: top-N, fidelity policy, aliases and manual keeps
 - `~/.cache/sync-deepinfra-models/`: raw public sources, HF metadata cache and OpenWebUI pre-apply snapshots
+- OpenHands (remote): `~/.openhands/profiles/*.json` + `~/.openhands/settings.json` on `--openhands-host`
 
 No local task results influence ranks. A short real Pi tool-loop check may be run before enabling an endpoint, but it is an integration gate, not another capability input.

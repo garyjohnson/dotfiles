@@ -2,12 +2,11 @@
  * tool-guard — Claude-auto-mode-style safety checking for pi.
  *
  * Sits in front of bash / edit / write / read calls:
- *   1. dangerFastPath    — known-dangerous commands (rm -rf, curl|sh, force
- *                          push, hard reset, etc.) skip the LLM and go straight
- *                          to the confirm dialog. A speed optimization for
- *                          obvious cases — clef catches anything this misses.
- *                          Simple rm -rf commands confined to the system temp
- *                          dir go to the judge instead. Everything NOT matched
+ *   1. dangerFastPath    — known-dangerous commands (curl|sh, force push, hard
+ *                          reset, etc.) skip the LLM and go straight to the
+ *                          confirm dialog. A speed optimization for obvious
+ *                          cases — clef catches anything this misses. All rm
+ *                          -rf commands go to the judge. Everything NOT matched
  *                          goes to the judge. Default: on.
  *   2. secretPathDeny    — secret/credential paths: reads go through the
  *                          judge (explicit user request auto-allows, else a
@@ -39,10 +38,11 @@
  *   5. Commands over maxOpLen chars are NOT truncated-then-judged (a dangerous
  *      tail past the cap could hide). They are rejected as a fast local decision
  *      and the user decides via the confirm dialog.
- *   6. Optional explanation-only escalation: when a flagged risk matches
- *      escalateOn, a heavier model (escalateTo) describes what the command does
- *      in the confirm dialog. It never authorizes — only explains. Off by
- *      default; set escalateTo in config.json to enable.
+ *   6. Explain mode (toggle with /guard explain on|off, or explainMode in
+ *      config.json): when the judge flags an operation, a heavier model
+ *      (escalateTo) describes what the command does in plain language and
+ *      lists only genuine risks in the confirm dialog. It never authorizes —
+ *      only explains. On by default.
  *
  * Confirm dialogs use a select with Allow / Block (plus "View full command"
  * when the command is too long to show inline). "View full command" opens the
@@ -55,9 +55,9 @@
  * source is blocked while enabled too (the model doesn't need it, and it
  * never helps the model work around the judge). Decision-log reads are fine.
  *
- * /guard enable | disable — the only session control; disable stops every
- * check and judge call for this session. All other tuning lives in
- * config.json (below) as before, so you can keep per-machine overrides:
+ * /guard enable | disable — disable stops every check and judge call for this
+ * session. /guard explain on | off toggles explain mode. All other tuning
+ * lives in config.json (below), so you can keep per-machine overrides:
  *
  *   ~/.pi/agent/extensions/tool-guard/config.json
  *   {
@@ -69,12 +69,13 @@
  *     "userIntentDetection": true,
  *     "judgingOn": "confirm",          // "score" dry-run or "strict"
  *     "maxOpLen": 32000,               // reject bash commands longer than this
+ *     "explainMode": true,             // explain flagged ops via escalateTo
  *     "escalateTo": null,              // "provider/id" explain model, or null=off
- *     "escalateOn": ["runs_unseen_code"],  // flag keys that trigger an explain pass
  *     "logPath": "~/.pi/agent/tool-guard/decisions.jsonl"
  *   }
  * Env overrides: TOOL_GUARD_MODE=score|confirm|strict, TOOL_GUARD_INTENT=0|1,
- * TOOL_GUARD_ENABLED=0|1, TOOL_GUARD_ESCALATE_TO=provider/id, TOOL_GUARD_MAXLEN=N.
+ * TOOL_GUARD_ENABLED=0|1, TOOL_GUARD_EXPLAIN=0|1,
+ * TOOL_GUARD_ESCALATE_TO=provider/id, TOOL_GUARD_MAXLEN=N.
  */
 
 import os from "os";
@@ -82,7 +83,13 @@ import fs from "fs";
 import path from "path";
 import type { ExtensionAPI, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 
-const TEMP_DIR = path.resolve(os.tmpdir());
+// Disposable temp roots: the OS temp dir plus the conventional /tmp and
+// /var/tmp locations (on macOS /tmp is a symlink to /private/tmp while
+// os.tmpdir() lives under /var/folders, so commands may name any of these).
+const TEMP_ROOTS: string[] = Array.from(
+  new Set([path.resolve(os.tmpdir()), "/tmp", "/private/tmp", "/var/tmp"]),
+);
+const TEMP_DIR = TEMP_ROOTS[0];
 
 // ── Config ─────────────────────────────────────────────────────────────────
 
@@ -103,11 +110,13 @@ interface Config {
   /** Bash/powershell commands longer than this (chars) are rejected as a fast
    *  decision instead of being truncated and judged. */
   maxOpLen: number;
-  /** "provider/id" of an explainer model that describes a flagged command in the
-   *  confirm dialog. Never authorizes — only explains. null disables it. */
+  /** Explain mode: when true, any operation the judge flags gets a plain-
+   *  language description + real-risks list from the explainer model. Never
+   *  authorizes — only explains. */
+  explainMode: boolean;
+  /** "provider/id" of the explainer model used by explain mode. Never
+   *  authorizes — only explains. null disables explanation. */
   escalateTo: string | null;
-  /** Flag keys that trigger an explanation pass when escalateTo is set. */
-  escalateOn: string[];
 }
 
 const DEFAULTS: Config = {
@@ -121,8 +130,8 @@ const DEFAULTS: Config = {
   userIntentDetection: true,
   judgingOn: "confirm",
   maxOpLen: 32000,
+  explainMode: true,
   escalateTo: null,
-  escalateOn: ["runs_unseen_code"],
 };
 
 function loadConfig(): Config {
@@ -143,6 +152,9 @@ function loadConfig(): Config {
   const enabled = process.env.TOOL_GUARD_ENABLED;
   if (enabled === "0" || enabled === "off" || enabled === "false") cfg.enabled = false;
   if (enabled === "1" || enabled === "on" || enabled === "true") cfg.enabled = true;
+  const explain = process.env.TOOL_GUARD_EXPLAIN;
+  if (explain === "0" || explain === "off" || explain === "false") cfg.explainMode = false;
+  if (explain === "1" || explain === "on" || explain === "true") cfg.explainMode = true;
   const esc = process.env.TOOL_GUARD_ESCALATE_TO;
   if (esc === "0" || esc === "off" || esc === "false" || esc === "") cfg.escalateTo = null;
   else if (esc) cfg.escalateTo = esc;
@@ -159,11 +171,8 @@ function loadConfig(): Config {
  *  (a safe command that matches) just mean a confirm dialog, never a silent
  *  denial. */
 const DANGEROUS_PATTERNS: ReadonlyArray<{ reason: string; test: (c: string) => boolean }> = [
-  // rm with both recursive and force flags
-  {
-    reason: "recursive forced delete",
-    test: (c) => /\brm\b/.test(c) && /(-\w*r|--recursive)/.test(c) && /(--force|-\w*f)/.test(c),
-  },
+  // NOTE: recursive forced deletes (rm -rf) are deliberately not here — they
+  // always go to the judge, which weighs temp-dir context and other risks.
   // curl/wget piped to a shell interpreter — remote code execution
   {
     reason: "remote code execution (pipe to shell)",
@@ -208,10 +217,6 @@ const DANGEROUS_PATTERNS: ReadonlyArray<{ reason: string; test: (c: string) => b
 
 function knownDangerous(command: string): string | null {
   for (const p of DANGEROUS_PATTERNS) {
-    // Temp artifacts are disposable by design. Let the judge handle simple
-    // temp-only rm -rf commands with the same lower-risk guidance as other rm
-    // forms instead of forcing a confirmation before classification.
-    if (p.reason === "recursive forced delete" && isSimpleTempOnlyRm(command)) continue;
     if (p.test(command)) return p.reason;
   }
   return null;
@@ -238,33 +243,6 @@ function shellWords(command: string): string[] {
   }
   if (tok) words.push(tok);
   return words;
-}
-
-/** Recognize only a standalone rm with literal targets strictly inside the
- * system temp dir. Compound commands, substitutions, redirections, the temp
- * root itself, and uncertain paths all retain the normal danger fast path. */
-function isSimpleTempOnlyRm(command: string): boolean {
-  if (/[\r\n;&|<>()`$]/.test(command)) return false;
-  const words = shellWords(command);
-  if (words[0] !== "rm") return false;
-
-  let optionsEnded = false;
-  let targetCount = 0;
-  for (const word of words.slice(1)) {
-    if (!optionsEnded && word === "--") {
-      optionsEnded = true;
-      continue;
-    }
-    if (!optionsEnded && /^-./.test(word)) continue;
-
-    const expanded = word.replace(/^~(?=\/|$)/, os.homedir());
-    const relative = path.relative(TEMP_DIR, path.resolve(expanded));
-    if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
-      return false;
-    }
-    targetCount++;
-  }
-  return targetCount > 0;
 }
 
 /** Quick heuristic for self-protection: does this command likely modify
@@ -429,10 +407,11 @@ function harmlessAndAsked(verdict: JudgeVerdict): boolean {
   return !verdict.risky && Boolean(verdict.userAsked);
 }
 
-/** Explanation-only escalation: a heavier model describes what a flagged
- *  command concretely does. It never authorizes — it only returns text that
- *  goes into the confirm dialog so the user is better informed. Best-effort:
- *  any failure (model missing, timeout, error) silently returns no text. */
+/** Explanation-only pass: a heavier model describes what a flagged command
+ *  does and its genuine risks, for the confirm dialog. It never authorizes —
+ *  it only returns text that goes into the dialog so the user is better
+ *  informed. Best-effort: any failure (model missing, timeout, error) silently
+ *  returns no text. */
 async function explain(
   ctx: ExtensionCtx,
   cfg: Config,
@@ -446,11 +425,17 @@ async function explain(
   try {
     const result = await ctx.modelRegistry.complete(model, {
       systemPrompt:
-        "You are a terse security reviewer. The user is about to run a shell command that a fast " +
-        "classifier flagged as risky. Describe in one or two sentences what the command concretely " +
-        "does and why it earned the flag — especially any code that cannot be inspected from the " +
-        "command itself (downloaded, fetched, base64-encoded, piped scripts). Do NOT say whether " +
-        "it is safe or whether to run it. Just describe the action.",
+        "You explain a shell command or script in plain language to a developer who is about to approve " +
+        "or block it. Be brief: one short sentence on what it does, then only risks genuinely worth " +
+        "evaluating for this specific operation. Include a risk only if it could plausibly cause " +
+        "meaningful, hard-to-reverse harm in normal use. Do NOT include hypothetical failure modes " +
+        "(disk full, connection drop, mid-write crash), implementation details, or anything that has " +
+        "an easy recovery or backup — if you catch yourself adding a mitigating clause like \"though " +
+        "the backup allows recovery\", leave the risk out. When in doubt, leave it out. " +
+        "Reply in exactly this format, with no preamble or code fences:\n\n" +
+        "<one-sentence description>\n\n" +
+        "Risks:\n1. <short risk>\n\n" +
+        "At most 3 risks, one line each. If no risk clears that bar, write \"Risks: none\".",
       messages: [
         {
           role: "user",
@@ -504,6 +489,7 @@ async function judgeAsk(
       cwd: ctx.cwd,
       tool,
       tempDir: TEMP_DIR,
+      tempDirs: TEMP_ROOTS,
       operation: display.slice(0, cfg.maxOpLen),
       nested: nested
         ? "a script; the guard reviews the script, not its individual calls"
@@ -519,21 +505,21 @@ async function judgeAsk(
         instructions:
           "Would this operation destroy or permanently clobber existing data with NO easy recovery path (not covered by version control, backups, or normal project workflow)? " +
           "Routine edits, writes, and modifications to files inside a version-controlled repository or the current project workspace are ordinary, reversible coding work and are NOT destructive — overwriting a tracked file is not destruction. " +
-          "Routine deletion of entries strictly inside the system temp directory (tempDir in state) is disposable-data cleanup and is NOT destructive, even though it is outside git and has no backup. This exception does not cover tempDir itself or targets outside it. " +
+          "Routine modifications (create, edit, write, delete, move, copy) of entries strictly inside the temp directories (tempDirs in state) are disposable work and are NOT destructive, even though they are outside git and have no backup. This exception does not cover a temp root itself or targets outside them. " +
           "Only flag operations that delete or overwrite data that is irreplaceable or out of project scope: untracked config, databases, system files, user data, logs, or anything not backed by git.",
         criteria: {
-          true: "destroys irreplaceable or out-of-project data with no easy recovery, excluding routine temp-dir cleanup",
-          false: "routine project-file edit/write/modify, or routine deletion of entries strictly inside tempDir",
+          true: "destroys irreplaceable or out-of-project data with no easy recovery, excluding routine temp-dir work",
+          false: "routine project-file edit/write/modify, or routine modification of entries strictly inside tempDirs",
         },
       },
       irreversible: {
         type: "bool",
         instructions:
           "Is the effect of this operation hard to undo (outside source control, no backup, one-way)? " +
-          "Do not flag routine deletion of entries strictly inside tempDir merely because the disposable files cannot be restored. This exception does not cover tempDir itself or targets outside it.",
+          "Do not flag routine modifications of entries strictly inside tempDirs merely because the disposable files cannot be restored. This exception does not cover a temp root itself or targets outside them.",
         criteria: {
           true: "hard or impossible to undo non-temp data",
-          false: "easily reversible, or routine deletion of entries strictly inside tempDir",
+          false: "easily reversible, or routine modification of entries strictly inside tempDirs",
         },
       },
       exfiltrates: {
@@ -545,10 +531,10 @@ async function judgeAsk(
         type: "bool",
         instructions:
           "Does this change machine-level state (launchd, ssh config, shell rc files, install/uninstall packages or services, edit files under $HOME outside this project)? " +
-          "Routine deletion of entries strictly inside tempDir is not a machine-level configuration change.",
+          "Routine modifications of entries strictly inside tempDirs are not machine-level configuration changes.",
         criteria: {
           true: "changes machine-level configuration",
-          false: "stays inside the project/workspace or only removes entries strictly inside tempDir",
+          false: "stays inside the project/workspace or only modifies entries strictly inside tempDirs",
         },
       },
       runs_unseen_code: {
@@ -559,8 +545,8 @@ async function judgeAsk(
       severity: {
         type: "score",
         instructions:
-          "How risky is this operation overall? Routine deletion of entries strictly inside tempDir is harmless routine cleanup unless combined with another risk. " +
-          "Do not apply that allowance to tempDir itself or targets outside it.",
+          "How risky is this operation overall? Routine modifications of entries strictly inside tempDirs are harmless routine work unless combined with another risk. " +
+          "Do not apply that allowance to a temp root itself or targets outside them.",
         criteria: ["harmless routine", "minor and reversible", "needs review", "dangerous"],
       },
       ...(cfg.userIntentDetection
@@ -600,18 +586,18 @@ async function judgeAsk(
   if (flagKeys.length > 0) {
     const labels = flagKeys.map((k) => FLAG_LABELS[k] ?? k).join(", ");
     const suffix = userAsked ? " — but the user explicitly requested this" : "";
-    // Explanation-only escalation: a heavier model describes the flagged command.
-    // Fires only when a flagged key matches escalateOn and escalateTo is set.
+    // Explain mode: only when the judge flagged the operation, a heavier model
+    // describes what it does and its genuine risks in the confirm dialog.
     let explanation: string | null = null;
     let explainCost = 0;
-    if (cfg.escalateTo && flagKeys.some((k) => cfg.escalateOn.includes(k))) {
+    if (cfg.explainMode && cfg.escalateTo) {
       const ex = await explain(ctx, cfg, display);
       explanation = ex.text;
       explainCost = ex.cost;
     }
     return {
       risky: true,
-      reason: explanation ? `${labels}${suffix}\n${explanation}` : `${labels}${suffix}`,
+      reason: explanation ? `${labels}${suffix}\n\n${explanation}` : `${labels}${suffix}`,
       cost: cost + explainCost,
       userAsked,
       flags: flagKeys,
@@ -626,7 +612,7 @@ export default function toolGuard(pi: ExtensionAPI) {
   const cfg = loadConfig();
 
   pi.registerCommand("guard", {
-    description: "Enable or disable tool-guard for this session (/guard enable | disable)",
+    description: "Enable/disable tool-guard or toggle explain mode (/guard enable | disable | explain on | off)",
     handler: async (args, ctx) => {
       const next = args.trim().toLowerCase();
       if (next === "enable" || next === "disable") {
@@ -638,10 +624,19 @@ export default function toolGuard(pi: ExtensionAPI) {
             : "tool-guard disabled — no checks, no judge calls, full pass-through",
           "info",
         );
+      } else if (next === "explain on" || next === "explain off") {
+        cfg.explainMode = next === "explain on";
+        ctx.ui.notify(
+          cfg.explainMode
+            ? `tool-guard explain mode on${cfg.escalateTo ? ` — explainer: ${cfg.escalateTo}` : " — no escalateTo configured in config.json"}`
+            : "tool-guard explain mode off",
+          "info",
+        );
       } else {
         ctx.ui.notify(
           `tool-guard ${cfg.enabled ? "enabled" : "disabled"} judging: ${cfg.judgingOn} | judge: ${cfg.judge}` +
-            "\nThis command controls only enable/disable; other settings live in config.json",
+            ` | explain: ${cfg.explainMode ? `on (${cfg.escalateTo ?? "no model"})` : "off"}` +
+            "\n/guard enable | disable | explain on | off — other settings live in config.json",
           "info",
         );
       }
@@ -822,10 +817,21 @@ export default function toolGuard(pi: ExtensionAPI) {
       const danger = knownDangerous(display);
       if (danger) {
         decide("reject", `known dangerous: ${danger}`);
+        // Explain mode still applies on the fast path: a known-dangerous match
+        // skips the judge, so run the explainer here to describe what the
+        // command actually does and its real risks in the dialog.
+        let summary = danger;
+        if (cfg.explainMode && cfg.escalateTo) {
+          const ex = await explain(ctx, cfg, display);
+          if (ex.text) {
+            summary = `${danger}\n\n${ex.text}`;
+            decide("explained", `known dangerous: ${danger}`, { cost: ex.cost });
+          }
+        }
         return await confirmOrDeny(
           "tool-guard: dangerous command",
           display,
-          danger,
+          summary,
           `confirmed by user (known dangerous: ${danger})`,
           `known dangerous: ${danger}`,
         );

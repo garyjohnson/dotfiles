@@ -179,7 +179,7 @@ class SyncTests(unittest.TestCase):
             policy = json.loads((sync.SKILL / 'policy.json').read_text())
             default = {'id': 'new/Model'}
             pi_plan = sync.plan_pi(selected, default, models_path, settings_path, policy)
-            payload = sync.plan_payload(pi_plan, None, selected, default)
+            payload = sync.plan_payload(pi_plan, None, None, selected, default)
             plan_path = Path(tmp) / 'plan.json'
             sync.write_plan(plan_path, payload)
             # Writing a plan must not touch the live config.
@@ -226,6 +226,135 @@ class SyncTests(unittest.TestCase):
                                              'pi': None, 'openwebui': None}))
             with self.assertRaises(SystemExit):
                 sync.load_plan(plan_path)
+
+    def _record(self, mid, ctx=1048576, inp=0.5625, outp=2.5, adjusted=30.0):
+        return {
+            'id': mid, 'adjusted': adjusted,
+            'model': {'max_tokens': ctx, 'tags': ['tools']},
+            'price': {'input': inp, 'output': outp, 'cacheRead': inp * 0.1,
+                      'cacheWrite': 0, '_has_cache': True},
+        }
+
+    def test_openhands_plan_updates_extends_and_commits(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            profiles = Path(tmp) / 'profiles'
+            profiles.mkdir()
+            settings_path = Path(tmp) / 'settings.json'
+            template = {
+                'model': 'deepinfra/zai-org/GLM-5.3',
+                'provider_connection_id': 'conn-1', 'auth_type': 'api_key',
+                'max_input_tokens': None, 'max_output_tokens': None,
+                'input_cost_per_token': 9e-07, 'output_cost_per_token': 4e-06,
+                'reasoning_effort': 'high', 'extended_thinking_budget': 200000,
+                'native_tool_calling': True, 'schema_version': 1,
+            }
+            (profiles / 'factory-glm53.json').write_text(json.dumps(template, indent=2) + '\n')
+            settings_path.write_text(json.dumps({
+                'active_profile': 'factory-glm53',
+                'agent_settings': {'llm': {
+                    'model': 'deepinfra/zai-org/GLM-5.3', 'api_key': 'ciphertext-secret-value',
+                    'max_input_tokens': None, 'max_output_tokens': None,
+                    'input_cost_per_token': 9e-07, 'output_cost_per_token': 4e-06,
+                    'reasoning_effort': 'high', 'extended_thinking_budget': 200000,
+                }},
+            }, indent=2) + '\n')
+            policy = json.loads((sync.SKILL / 'policy.json').read_text())
+            selected = [self._record('zai-org/GLM-5.3'), self._record('tencent/Hy4', inp=0.834, outp=2.501)]
+            snapshot = {
+                'profiles': {'factory-glm53.json': template},
+                'settings': {'exists': True, 'active_profile': 'factory-glm53', 'llm': {
+                    'model': 'deepinfra/zai-org/GLM-5.3', 'max_input_tokens': None,
+                    'max_output_tokens': None, 'input_cost_per_token': 9e-07,
+                    'output_cost_per_token': 4e-06, 'reasoning_effort': 'high',
+                    'extended_thinking_budget': 200000}},
+            }
+            plan = sync.plan_openhands_snapshot(selected, snapshot, policy, host=None,
+                                                profiles_dir=str(profiles), settings_path=str(settings_path))
+            # planning is side-effect free
+            self.assertFalse((profiles / 'Hy4.json').exists())
+            self.assertEqual(json.loads((profiles / 'factory-glm53.json').read_text())['max_output_tokens'], None)
+            self.assertEqual(plan['profiles_added'], ['Hy4'])
+            self.assertEqual(plan['profiles_updated'], ['factory-glm53'])
+            self.assertTrue(plan['settings_changed'])
+            self.assertTrue(plan['changed'])
+            sync.apply_openhands_local(plan, profiles, settings_path)
+            glm = json.loads((profiles / 'factory-glm53.json').read_text())
+            hy4 = json.loads((profiles / 'Hy4.json').read_text())
+            self.assertEqual(glm['max_input_tokens'], 1048576)
+            self.assertEqual(glm['max_output_tokens'], 131072)
+            self.assertAlmostEqual(glm['input_cost_per_token'], 5.625e-07)
+            self.assertAlmostEqual(glm['output_cost_per_token'], 2.5e-06)
+            self.assertIsNone(glm['reasoning_effort'])
+            self.assertIsNone(glm['extended_thinking_budget'])
+            self.assertEqual(hy4['model'], 'deepinfra/tencent/Hy4')
+            self.assertEqual(hy4['provider_connection_id'], 'conn-1')
+            self.assertAlmostEqual(hy4['input_cost_per_token'], 8.34e-07)
+            self.assertTrue((profiles / 'factory-glm53.json.bak').exists())
+            self.assertTrue(Path(str(settings_path) + '.bak').exists())
+            doc = json.loads(settings_path.read_text())
+            self.assertEqual(doc['agent_settings']['llm']['max_output_tokens'], 131072)
+            self.assertEqual(doc['agent_settings']['llm']['api_key'], 'ciphertext-secret-value')
+            self.assertIsNone(doc['agent_settings']['llm']['reasoning_effort'])
+
+    def test_plan_file_round_trips_openhands(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            profiles = Path(tmp) / 'profiles'
+            profiles.mkdir()
+            (profiles / 'factory-glm53.json').write_text(json.dumps({
+                'model': 'deepinfra/zai-org/GLM-5.3', 'provider_connection_id': 'conn-1',
+                'max_input_tokens': None, 'max_output_tokens': None,
+                'reasoning_effort': 'high', 'extended_thinking_budget': 200000,
+            }, indent=2) + '\n')
+            settings_path = Path(tmp) / 'settings.json'
+            settings_path.write_text(json.dumps({
+                'active_profile': 'factory-glm53',
+                'agent_settings': {'llm': {'model': 'deepinfra/zai-org/GLM-5.3',
+                    'max_input_tokens': None, 'max_output_tokens': None,
+                    'input_cost_per_token': 9e-07, 'output_cost_per_token': 4e-06,
+                    'reasoning_effort': 'high', 'extended_thinking_budget': 200000}},
+            }, indent=2) + '\n')
+            policy = json.loads((sync.SKILL / 'policy.json').read_text())
+            selected = [self._record('zai-org/GLM-5.3')]
+            snapshot = {
+                'profiles': {'factory-glm53.json': {
+                    'model': 'deepinfra/zai-org/GLM-5.3', 'provider_connection_id': 'conn-1',
+                    'max_input_tokens': None, 'max_output_tokens': None,
+                    'reasoning_effort': 'high', 'extended_thinking_budget': 200000}},
+                'settings': {'exists': True, 'active_profile': 'factory-glm53', 'llm': {
+                    'model': 'deepinfra/zai-org/GLM-5.3', 'max_input_tokens': None,
+                    'max_output_tokens': None, 'input_cost_per_token': 9e-07,
+                    'output_cost_per_token': 4e-06, 'reasoning_effort': 'high',
+                    'extended_thinking_budget': 200000}},
+            }
+            oh_plan = sync.plan_openhands_snapshot(selected, snapshot, policy, host=None,
+                                                   profiles_dir=str(profiles), settings_path=str(settings_path))
+            payload = sync.plan_payload(None, None, oh_plan, selected, {'id': 'zai-org/GLM-5.3'})
+            plan_path = Path(tmp) / 'plan.json'
+            sync.write_plan(plan_path, payload)
+            # plan writing leaves live config untouched
+            self.assertIsNone(json.loads((profiles / 'factory-glm53.json').read_text())['max_output_tokens'])
+            loaded = sync.load_plan(plan_path)
+            self.assertEqual(loaded['openhands']['profiles_updated'], ['factory-glm53'])
+            sync.apply_plan(loaded, no_ntfy=True)
+            self.assertEqual(json.loads((profiles / 'factory-glm53.json').read_text())['max_output_tokens'], 131072)
+            self.assertEqual(json.loads(settings_path.read_text())['agent_settings']['llm']['max_output_tokens'], 131072)
+
+    def test_parse_targets(self):
+        self.assertEqual(sync.parse_targets('all'), ['pi', 'openwebui', 'openhands'])
+        self.assertEqual(sync.parse_targets('pi,openhands'), ['pi', 'openhands'])
+        self.assertEqual(sync.parse_targets('1, 3'), ['pi', 'openhands'])
+        self.assertEqual(sync.parse_targets('oh,webui'), ['openhands', 'openwebui'])
+        with self.assertRaises(SystemExit):
+            sync.parse_targets('bogus')
+
+    def test_prompt_targets_default_and_choice(self):
+        from unittest import mock
+        with mock.patch('builtins.input', return_value=''):
+            self.assertEqual(sync.prompt_targets(), ['pi', 'openwebui', 'openhands'])
+        with mock.patch('builtins.input', return_value='pi,openhands'):
+            self.assertEqual(sync.prompt_targets(), ['pi', 'openhands'])
 
 
 if __name__ == '__main__':

@@ -23,6 +23,11 @@ PLAN_SCHEMA = 'sync-deepinfra-models/plan/v1'
 AA_PROVIDER_URL = 'https://artificialanalysis.ai/providers/deepinfra'
 AA_FRONTIER_URL = 'https://artificialanalysis.ai/evaluations/frontiercode-2-0'
 AA_TERMINAL_URL = 'https://artificialanalysis.ai/evaluations/terminalbench-4-1'
+OPENHANDS_HOST = os.environ.get('OPENHANDS_SSH_HOST', 'openhands')
+OPENHANDS_PROFILES_REMOTE = '~/.openhands/profiles'
+OPENHANDS_SETTINGS_REMOTE = '~/.openhands/settings.json'
+TARGETS = ('pi', 'openwebui', 'openhands')
+DEFAULT_TARGETS = TARGETS
 
 
 def log(s: str) -> None: print(s)
@@ -528,6 +533,236 @@ def sync_settings_preview(raw: str, selected: list[dict], default: dict) -> dict
     }
 
 
+def openhands_profile_stem(mid: str, taken: set[str]) -> str:
+    base = re.sub(r'[^A-Za-z0-9._-]+', '-', mid.split('/', 1)[-1]).strip('-') or 'model'
+    name = base
+    if name in taken:
+        parent = re.sub(r'[^A-Za-z0-9._-]+', '-', mid.split('/', 1)[0]).strip('-') or 'deepinfra'
+        name = f'{parent}-{base}'
+    candidate, i = name, 2
+    while candidate in taken:
+        candidate = f'{name}-{i}'; i += 1
+    return candidate
+
+
+def openhands_profile_for_record(record: dict, template: dict, policy: dict) -> dict:
+    """Build an OpenHands LLM profile from a selected DeepInfra record.
+
+    Mirrors pi's DeepInfra values: contextWindow -> max_input_tokens,
+    maxTokens (policy cap) -> max_output_tokens, per-million costs / 1e6 ->
+    per-token costs, and no reasoning_effort/extended thinking budget (pi sets
+    supportsReasoningEffort false for DeepInfra).
+    """
+    mid, model, price = record['id'], record['model'], record['price']
+    context = int(model.get('max_tokens') or 0)
+    profile = deepcopy(template)
+    profile['model'] = 'deepinfra/' + mid
+    profile['max_input_tokens'] = context
+    profile['max_output_tokens'] = min(context, int(policy['max_output_tokens']))
+    profile['input_cost_per_token'] = round(price['input'] / 1e6, 12)
+    profile['output_cost_per_token'] = round(price['output'] / 1e6, 12)
+    profile['reasoning_effort'] = None
+    profile['extended_thinking_budget'] = None
+    profile.setdefault('schema_version', 1)
+    return profile
+
+
+def _openhands_snapshot_script() -> str:
+    return r"""
+import json, os
+from pathlib import Path
+base = Path.home() / '.openhands'
+profiles = {}
+pdir = base / 'profiles'
+if pdir.is_dir():
+    for path in sorted(pdir.glob('*.json')):
+        profiles[path.name] = json.loads(path.read_text())
+settings = {'exists': False}
+sp = base / 'settings.json'
+if sp.exists():
+    d = json.loads(sp.read_text())
+    llm = ((d.get('agent_settings') or {}).get('llm') or {})
+    fields = ('model', 'max_input_tokens', 'max_output_tokens',
+              'input_cost_per_token', 'output_cost_per_token',
+              'reasoning_effort', 'extended_thinking_budget')
+    settings = {'exists': True, 'active_profile': d.get('active_profile'),
+                'llm': {k: llm.get(k) for k in fields}}
+print(json.dumps({'profiles': profiles, 'settings': settings}))
+"""
+
+
+def _openhands_apply_script() -> str:
+    return r"""
+import json, os, sys
+from pathlib import Path
+payload = json.load(sys.stdin)
+base = Path.home() / '.openhands'
+pdir = base / 'profiles'
+pdir.mkdir(parents=True, exist_ok=True)
+for write in payload.get('writes') or []:
+    path = pdir / write['name']
+    if write.get('existed') and path.exists():
+        Path(str(path) + '.bak').write_text(path.read_text())
+    path.write_text(write['new_text'])
+    try: path.chmod(0o600)
+    except OSError: pass
+if payload.get('settings_changed') and payload.get('settings_patch'):
+    sp = base / 'settings.json'
+    if sp.exists():
+        doc = json.loads(sp.read_text())
+        if doc.get('active_profile') != payload.get('settings_active_profile'):
+            print('WARN: OpenHands active_profile changed since plan; skipping settings.json patch', file=sys.stderr)
+        else:
+            llm = ((doc.get('agent_settings') or {}).get('llm'))
+            if not isinstance(llm, dict):
+                print('WARN: OpenHands settings.json has no agent_settings.llm', file=sys.stderr)
+            else:
+                Path(str(sp) + '.bak').write_text(sp.read_text())
+                llm.update(payload['settings_patch'])
+                sp.write_text(json.dumps(doc, indent=2) + '\n')
+                try: sp.chmod(0o600)
+                except OSError: pass
+print(json.dumps({'applied': True}))
+"""
+
+
+def _ssh_openhands(host: str, script: str) -> str:
+    cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', host, 'python3', '-']
+    result = subprocess.run(cmd, input=script, capture_output=True, text=True, timeout=120)
+    if result.returncode != 0:
+        raise RuntimeError((result.stderr or result.stdout).strip()[:500] or f'ssh {host} failed')
+    return result.stdout
+
+
+def fetch_openhands_snapshot(host: str) -> dict:
+    out = _ssh_openhands(host, _openhands_snapshot_script())
+    try: return json.loads(out)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f'invalid OpenHands snapshot from {host}: {out[:200]}') from exc
+
+
+def plan_openhands_snapshot(selected: list[dict], snapshot: dict, policy: dict, *,
+                            host: str | None = None,
+                            profiles_dir: str = OPENHANDS_PROFILES_REMOTE,
+                            settings_path: str = OPENHANDS_SETTINGS_REMOTE) -> dict:
+    """Plan OpenHands profile updates/additions from a snapshot without writing."""
+    profiles = snapshot.get('profiles') or {}
+    existing: dict[str, dict] = {}
+    for filename, data in sorted(profiles.items()):
+        if not isinstance(data, dict): continue
+        model = data.get('model') or ''
+        mid = model.split('/', 1)[1] if model.startswith('deepinfra/') else model
+        existing.setdefault(mid, {'name': filename, 'stem': Path(filename).stem, 'data': data})
+
+    settings = snapshot.get('settings') or {}
+    active_profile = settings.get('active_profile')
+
+    template = None
+    if active_profile:
+        for entry in existing.values():
+            if entry['stem'] == active_profile and entry['data'].get('provider_connection_id'):
+                template = entry['data']; break
+    if template is None and 'zai-org/GLM-5.3' in existing and existing['zai-org/GLM-5.3']['data'].get('provider_connection_id'):
+        template = existing['zai-org/GLM-5.3']['data']
+    if template is None:
+        for entry in existing.values():
+            if entry['data'].get('provider_connection_id'):
+                template = entry['data']; break
+    if template is None:
+        raise RuntimeError('no OpenHands profile with provider_connection_id to use as template')
+
+    taken = {entry['stem'] for entry in existing.values()}
+    writes, added, updated, unchanged = [], [], [], []
+    updated_profiles: dict[str, dict] = {}
+    for record in sorted(selected, key=lambda r: r['id'].lower()):
+        mid = record['id']
+        if mid in existing:
+            entry = existing[mid]
+            old = entry['data']
+            new = openhands_profile_for_record(record, old, policy)
+            if new != old:
+                writes.append({'name': entry['name'], 'existed': True,
+                               'new_text': json.dumps(new, indent=2) + '\n'})
+                updated.append(entry['stem'])
+            else:
+                unchanged.append(entry['stem'])
+            updated_profiles[entry['stem']] = new
+        else:
+            stem = openhands_profile_stem(mid, taken); taken.add(stem)
+            name = f'{stem}.json'
+            new = openhands_profile_for_record(record, template, policy)
+            writes.append({'name': name, 'existed': False,
+                           'new_text': json.dumps(new, indent=2) + '\n'})
+            added.append(stem); updated_profiles[stem] = new
+
+    settings_patch = None
+    settings_changed = False
+    settings_active = None
+    if active_profile and active_profile in updated_profiles and settings.get('exists'):
+        llm = settings.get('llm') or {}
+        prof = updated_profiles[active_profile]
+        fields = ('model', 'max_input_tokens', 'max_output_tokens',
+                  'input_cost_per_token', 'output_cost_per_token',
+                  'reasoning_effort', 'extended_thinking_budget')
+        patch = {k: prof.get(k) for k in fields}
+        if any(llm.get(k) != v for k, v in patch.items()):
+            settings_patch = patch
+            settings_changed = True
+            settings_active = active_profile
+
+    return {
+        'host': host, 'profiles_dir': profiles_dir, 'settings_path': settings_path,
+        'profiles_added': sorted(added), 'profiles_updated': sorted(updated),
+        'profiles_unchanged': sorted(unchanged), 'writes': writes,
+        'settings_patch': settings_patch, 'settings_changed': settings_changed,
+        'settings_active_profile': settings_active,
+        'changed': bool(writes) or settings_changed,
+    }
+
+
+def plan_openhands(selected: list[dict], host: str, policy: dict) -> dict:
+    return plan_openhands_snapshot(selected, fetch_openhands_snapshot(host), policy, host=host)
+
+
+def apply_openhands_local(plan: dict, profiles_dir: Path, settings_path: Path) -> None:
+    """Local apply helper (used by tests); remote path uses commit_openhands."""
+    if not plan or not plan.get('changed'): return
+    profiles_dir.mkdir(parents=True, exist_ok=True)
+    for write in plan.get('writes') or []:
+        path = profiles_dir / write['name']
+        if write.get('existed') and path.exists(): backup(path)
+        path.write_text(write['new_text'])
+        try: path.chmod(0o600)
+        except OSError: pass
+    if plan.get('settings_changed') and plan.get('settings_patch') and settings_path.exists():
+        doc = json.loads(settings_path.read_text())
+        if doc.get('active_profile') != plan.get('settings_active_profile'):
+            warn(f'OpenHands active_profile changed since plan ({doc.get("active_profile")!r}); skipping settings.json patch')
+            return
+        llm = ((doc.get('agent_settings') or {}).get('llm'))
+        if not isinstance(llm, dict):
+            raise RuntimeError('OpenHands settings.json has no agent_settings.llm')
+        backup(settings_path)
+        llm.update(plan['settings_patch'])
+        settings_path.write_text(json.dumps(doc, indent=2) + '\n')
+        try: settings_path.chmod(0o600)
+        except OSError: pass
+
+
+def commit_openhands(plan: dict) -> None:
+    if not plan or not plan.get('changed'): return
+    if plan.get('host'):
+        payload = {k: plan.get(k) for k in ('writes', 'settings_patch', 'settings_changed', 'settings_active_profile')}
+        script = _openhands_apply_script().replace(
+            'payload = json.load(sys.stdin)',
+            f'payload = json.loads({json.dumps(payload)!r})', 1)
+        out = _ssh_openhands(plan['host'], script)
+        if not out.strip(): raise RuntimeError(f'OpenHands apply on {plan["host"]} returned no output')
+        return
+    apply_openhands_local(plan, Path(plan.get('profiles_dir') or OPENHANDS_PROFILES_REMOTE),
+                          Path(plan.get('settings_path') or OPENHANDS_SETTINGS_REMOTE))
+
+
 def owui_token() -> str:
     token = env_value('OPENWEBUI_API_KEY')
     if token: return token
@@ -637,10 +872,10 @@ def print_rankings(capability: list[dict], values: list[dict]) -> None:
         log(f' {i:2}. {r["value"]:7.2f}  {r["id"]:<47} adj={r["adjusted"]:.2f} cost=${r["cost_task"]:.4f}')
 
 
-def print_plan(pi_plan: dict | None, owui_plan: dict | None) -> None:
+def print_plan(pi_plan: dict | None, owui_plan: dict | None, oh_plan: dict | None) -> None:
     log('\nPENDING CHANGES')
     if pi_plan is None:
-        log('  Pi: skipped (--skip-pi)')
+        log('  Pi: skipped (not selected)')
     elif change_count(pi_plan) == 0:
         log('  Pi: no changes')
     else:
@@ -653,7 +888,7 @@ def print_plan(pi_plan: dict | None, owui_plan: dict | None) -> None:
         if s['removed_compaction']: log('    compaction refs removed: ' + ', '.join(s['removed_compaction']))
         log(f'    scoped DeepInfra models: {len(s["scoped"])}')
     if owui_plan is None:
-        log('  OpenWebUI: skipped (--skip-openwebui)')
+        log('  OpenWebUI: skipped (not selected)')
     elif owui_plan.get('skipped'):
         log(f'  OpenWebUI: {owui_plan["skipped"]}')
     elif not owui_plan['changed']:
@@ -664,6 +899,60 @@ def print_plan(pi_plan: dict | None, owui_plan: dict | None) -> None:
         if owui_plan['removed']: log(f'    - {len(owui_plan["removed"])} removed: ' + ', '.join(owui_plan['removed']))
         log('    default: ' + owui_plan['default'])
         log('    pinned:  ' + ', '.join(owui_plan['pinned']))
+    if oh_plan is None:
+        log('  OpenHands: skipped (not selected)')
+    elif not oh_plan.get('changed'):
+        log('  OpenHands: no changes')
+    else:
+        log(f'  OpenHands: {len(oh_plan["profiles_added"])} added, {len(oh_plan["profiles_updated"])} updated')
+        if oh_plan['profiles_added']:
+            log('    + added:  ' + ', '.join(oh_plan['profiles_added']))
+        if oh_plan['profiles_updated']:
+            log('    ~ updated: ' + ', '.join(oh_plan['profiles_updated']))
+        if oh_plan.get('settings_changed'):
+            log('    settings.json active profile synced: ' + str(oh_plan.get('settings_active_profile')))
+
+
+TARGET_ALIASES = {
+    'pi': 'pi',
+    'openwebui': 'openwebui', 'webui': 'openwebui', 'open-webui': 'openwebui',
+    'openhands': 'openhands', 'open-hands': 'openhands', 'oh': 'openhands',
+}
+
+
+def parse_targets(raw: str) -> list[str]:
+    chosen: list[str] = []
+    for part in raw.replace(';', ',').split(','):
+        value = part.strip().lower()
+        if not value: continue
+        if value in ('all', '*'):
+            return list(TARGETS)
+        if value.isdigit():
+            idx = int(value)
+            if not 1 <= idx <= len(TARGETS): die(f'invalid target number: {value}')
+            target = TARGETS[idx - 1]
+        elif value in TARGET_ALIASES:
+            target = TARGET_ALIASES[value]
+        else:
+            die(f'unknown target {value!r} (choose from {", ".join(TARGETS)} or "all")')
+        if target not in chosen: chosen.append(target)
+    if not chosen: die('no targets selected')
+    return chosen
+
+
+def prompt_targets(default: tuple[str, ...] = DEFAULT_TARGETS) -> list[str]:
+    log('\nSelect targets to update:')
+    for i, target in enumerate(TARGETS, 1):
+        log(f'  {i}) {target}')
+    default_label = 'all' if tuple(default) == TARGETS else ','.join(default)
+    try:
+        answer = input(f'Targets (comma-separated names/numbers or "all") [{default_label}]: ').strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        die('aborted: no targets selected', 2)
+    if not answer:
+        return list(default)
+    return parse_targets(answer)
 
 
 def confirm(prompt: str = 'Apply these changes? [y/N] ') -> bool:
@@ -678,7 +967,7 @@ def confirm(prompt: str = 'Apply these changes? [y/N] ') -> bool:
     return answer in ('y', 'yes')
 
 
-def plan_payload(pi_plan: dict | None, owui_plan: dict | None, selected: list[dict], default: dict) -> dict:
+def plan_payload(pi_plan: dict | None, owui_plan: dict | None, oh_plan: dict | None, selected: list[dict], default: dict) -> dict:
     """Serialize an approved change set as literal write payloads.
 
     No credentials are included: OpenWebUI values are the model config only, and the
@@ -712,6 +1001,19 @@ def plan_payload(pi_plan: dict | None, owui_plan: dict | None, selected: list[di
             'added': owui_plan['added'],
             'removed': owui_plan['removed'],
             'count': owui_plan['count'],
+        },
+        'openhands': None if oh_plan is None else {
+            'host': oh_plan.get('host'),
+            'profiles_dir': oh_plan['profiles_dir'],
+            'settings_path': oh_plan['settings_path'],
+            'profiles_added': oh_plan['profiles_added'],
+            'profiles_updated': oh_plan['profiles_updated'],
+            'profiles_unchanged': oh_plan['profiles_unchanged'],
+            'writes': oh_plan['writes'],
+            'settings_patch': oh_plan['settings_patch'],
+            'settings_changed': oh_plan['settings_changed'],
+            'settings_active_profile': oh_plan['settings_active_profile'],
+            'changed': oh_plan['changed'],
         },
     }
 
@@ -760,6 +1062,7 @@ def load_plan(path: Path) -> dict:
 def apply_plan(payload: dict, *, no_ntfy: bool = False) -> None:
     """Execute a previously approved plan verbatim. Re-rankings are never consulted."""
     pi_part, owui_part = payload['pi'], payload['openwebui']
+    oh_part = payload.get('openhands')
     applied = []
     if pi_part:
         models_path = Path(pi_part['models_path'])
@@ -807,11 +1110,21 @@ def apply_plan(payload: dict, *, no_ntfy: bool = False) -> None:
         except Exception as exc:
             owui_state = 'failed'
             warn(f'OpenWebUI apply failed: {exc}')
+    oh_state = 'skipped'
+    if oh_part and oh_part.get('changed'):
+        try:
+            commit_openhands(oh_part)
+            oh_state = 'applied'
+            log(f'  OpenHands: applied ({len(oh_part.get("writes") or [])} profile writes)')
+        except Exception as exc:
+            oh_state = 'failed'
+            warn(f'OpenHands apply failed: {exc}')
     log('\nApplied.')
     if not no_ntfy:
         summary = (f'{len(payload["selected"])} models selected from public benchmarks'
-                   f'; default {payload["default"]}; OpenWebUI {owui_state}')
+                   f'; default {payload["default"]}; OpenWebUI {owui_state}; OpenHands {oh_state}')
         if owui_state == 'failed': summary += '; see log for the OpenWebUI error'
+        if oh_state == 'failed': summary += '; see log for the OpenHands error'
         try: notify(summary)
         except Exception as exc: warn(f'NTFY failed: {exc}')
     log('Sync complete')
@@ -825,12 +1138,15 @@ def main() -> None:
     ap.add_argument('--yes', '-y', action='store_true', help='skip the interactive Y/N confirmation (scripted re-runs only)')
     ap.add_argument('--offline', action='store_true', help='use cached public source data only')
     ap.add_argument('--refresh', action='store_true', help='bypass cached source files')
-    ap.add_argument('--skip-pi', action='store_true')
+    ap.add_argument('--skip-pi', action='store_true', help='partial run: do not touch Pi')
     ap.add_argument('--skip-openwebui', action='store_true', help='partial run: do not touch OpenWebUI')
+    ap.add_argument('--skip-openhands', action='store_true', help='partial run: do not touch OpenHands')
+    ap.add_argument('--targets', metavar='LIST', help='comma-separated targets: pi,openwebui,openhands (or all)')
     ap.add_argument('--no-ntfy', action='store_true', help='partial run: do not send a notification')
     ap.add_argument('--top-n', type=int)
     ap.add_argument('--pi-models', type=Path, default=Path.home() / '.pi/agent/models.json')
     ap.add_argument('--pi-settings', type=Path, default=Path.home() / '.pi/agent/settings.json')
+    ap.add_argument('--openhands-host', default=OPENHANDS_HOST, help='ssh host for OpenHands (default: openhands)')
     args = ap.parse_args()
     if args.apply_plan_path and args.dry_run: die('--apply cannot be combined with --dry-run')
     if args.plan and args.dry_run: die('--plan cannot be combined with --dry-run (--plan never writes config already)')
@@ -840,6 +1156,18 @@ def main() -> None:
         log(f'  default: {payload["default"]}')
         apply_plan(payload, no_ntfy=args.no_ntfy)
         return
+    skip_flags = {'pi': args.skip_pi, 'openwebui': args.skip_openwebui, 'openhands': args.skip_openhands}
+    if args.targets is not None:
+        targets = parse_targets(args.targets)
+    elif any(skip_flags.values()):
+        targets = [t for t in TARGETS if not skip_flags[t]]
+    elif sys.stdin.isatty():
+        targets = prompt_targets()
+    else:
+        targets = list(DEFAULT_TARGETS)
+    targets = [t for t in targets if not skip_flags.get(t)]
+    if not targets: die('no targets selected')
+
     policy = json.loads((SKILL / 'policy.json').read_text())
     top_n = args.top_n or int(policy['top_n'])
     ranked, challengers, meta = candidates(policy, args.offline, args.refresh)
@@ -860,17 +1188,25 @@ def main() -> None:
 
     # Plan every target first so the operator approves one complete table.
     pi_plan = None
-    if not args.skip_pi:
+    if 'pi' in targets:
         pi_plan = plan_pi(selected, default, args.pi_models, args.pi_settings, policy)
     owui_plan = None
-    if not args.skip_openwebui:
+    if 'openwebui' in targets:
         try:
             owui_plan = plan_openwebui(selected, default, pins=balanced_pins(capability, values))
         except Exception as exc:
             warn(f'OpenWebUI planning failed: {exc}')
-    print_plan(pi_plan, owui_plan)
+    oh_plan = None
+    if 'openhands' in targets:
+        try:
+            oh_plan = plan_openhands(selected, args.openhands_host, policy)
+        except Exception as exc:
+            warn(f'OpenHands planning failed: {exc}')
+    print_plan(pi_plan, owui_plan, oh_plan)
 
-    pending = (pi_plan is not None and change_count(pi_plan) > 0) or (owui_plan is not None and owui_plan.get('changed'))
+    pending = ((pi_plan is not None and change_count(pi_plan) > 0)
+               or (owui_plan is not None and owui_plan.get('changed'))
+               or (oh_plan is not None and oh_plan.get('changed')))
     if args.dry_run:
         log('\nDRY RUN: no configuration changed')
         return
@@ -878,7 +1214,7 @@ def main() -> None:
         if not pending:
             log('\nNothing to apply: configuration already matches the ranking')
             return
-        write_plan(args.plan, plan_payload(pi_plan, owui_plan, selected, default))
+        write_plan(args.plan, plan_payload(pi_plan, owui_plan, oh_plan, selected, default))
         log(f'\nPlan written to {args.plan} (no changes applied)')
         log(f'Review it, then apply with: {Path(sys.argv[0]).name} --apply {args.plan}')
         return
@@ -902,11 +1238,20 @@ def main() -> None:
         except Exception as exc:
             owui_state = 'failed'
             warn(f'OpenWebUI apply failed: {exc}')
+    oh_state = 'skipped'
+    if oh_plan is not None:
+        try:
+            commit_openhands(oh_plan)
+            oh_state = 'applied' if oh_plan.get('changed') else 'no changes'
+        except Exception as exc:
+            oh_state = 'failed'
+            warn(f'OpenHands apply failed: {exc}')
     log('\nApplied.')
     if not args.no_ntfy:
         summary = (f'{len(selected)} models selected from public benchmarks; default {default["id"]}'
-                   f'; OpenWebUI {owui_state}')
+                   f'; OpenWebUI {owui_state}; OpenHands {oh_state}')
         if owui_state == 'failed': summary += '; see log for the OpenWebUI error'
+        if oh_state == 'failed': summary += '; see log for the OpenHands error'
         try: notify(summary)
         except Exception as exc: warn(f'NTFY failed: {exc}')
     log('Sync complete')
