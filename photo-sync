@@ -495,8 +495,8 @@ def cmd_status(args):
     if args.json:
         print(json.dumps(collect_status(cfg), indent=2, default=str))
     else:
-        print(f"photo-sync status  ({CONFIG_FILE})")
-        print()
+        print(f"photo-sync status  ({CONFIG_FILE})", flush=True)
+        print(flush=True)
         print_status(cfg, collect_status(cfg), header=False)
     return 0
 
