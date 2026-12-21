@@ -1,9 +1,9 @@
-# photos-sync
+# photo-sync
 
 Backs up an Apple Photos library to an SMB share with
 [osxphotos](https://github.com/RhetTbull/osxphotos). One Python file
-(`photos-sync`, stdlib only, `/usr/bin/python3`) in this repo; `install`
-symlinks it to `~/.local/bin/photos-sync` (already on PATH) and installs the
+(`photo-sync`, stdlib only, `/usr/bin/python3`) in this repo; `install`
+symlinks it to `~/.local/bin/photo-sync` (already on PATH) and installs the
 LaunchAgent.
 
 The export itself is incremental and idempotent (`--update --overwrite
@@ -14,33 +14,33 @@ never overlap.
 ## Usage
 
 ```bash
-./photos-sync install        # interactive setup: config, mount point, LaunchAgent
-./photos-sync status         # what's it doing, exported/total/remaining, errors
-./photos-sync status --watch # live refresh (every 5s)
-./photos-sync doctor         # full diagnostics, prints the fix for anything broken
-./photos-sync doctor --fix   # apply the safe automatic fixes (mount point, bootstrap)
-./photos-sync logs           # tail the newest sync log (use -f to follow)
-./photos-sync logs -n 200    # last 200 lines, no follow
-./photos-sync logs -l        # the launchd log instead
-./photos-sync logs --report  # summary of the latest export report CSV
-./photos-sync logs --errors  # only the problem rows from that report
-./photos-sync sync           # kick off a sync now (via launchd, no overlap)
-./photos-sync run            # foreground worker (launchd invokes this)
-./photos-sync power status   # power source, lid, SleepDisabled, acwake
-./photos-sync power on       # stay awake with lid closed + no display (AC only)
-./photos-sync power off      # revert
-./photos-sync power auto     # toggle SleepDisabled only during sync runs
-./photos-sync config         # show effective config (password masked)
-./photos-sync fda            # open Full Disk Access pane + copy the python path
-./photos-sync uninstall      # remove the LaunchAgent (keeps config/state)
+./photo-sync install        # interactive setup: config, mount point, LaunchAgent
+./photo-sync status         # what's it doing, exported/total/remaining, errors
+./photo-sync status --watch # live refresh (every 5s)
+./photo-sync doctor         # full diagnostics, prints the fix for anything broken
+./photo-sync doctor --fix   # apply the safe automatic fixes (mount point, bootstrap)
+./photo-sync logs           # tail the newest sync log (use -f to follow)
+./photo-sync logs -n 200    # last 200 lines, no follow
+./photo-sync logs -l        # the launchd log instead
+./photo-sync logs --report  # summary of the latest export report CSV
+./photo-sync logs --errors  # only the problem rows from that report
+./photo-sync sync           # kick off a sync now (via launchd, no overlap)
+./photo-sync run            # foreground worker (launchd invokes this)
+./photo-sync power status   # power source, lid, SleepDisabled, acwake
+./photo-sync power on       # stay awake with lid closed + no display (AC only)
+./photo-sync power off      # revert
+./photo-sync power auto     # toggle SleepDisabled only during sync runs
+./photo-sync config         # show effective config (password masked)
+./photo-sync fda            # open Full Disk Access pane + copy the python path
+./photo-sync uninstall      # remove the LaunchAgent (keeps config/state)
 ```
 
-`install` symlinks the repo file to `~/.local/bin/photos-sync`, so
-`photos-sync` works from any shell (no sudo, nothing copied).
+`install` symlinks the repo file to `~/.local/bin/photo-sync`, so
+`photo-sync` works from any shell (no sudo, nothing copied).
 
 ## Config
 
-`~/.config/photos-sync/config.json` (0600 — holds the SMB password). Written
+`~/.config/photo-sync/config.json` (0600 — holds the SMB password). Written
 by `install`; re-run `install` to change anything (it recalls previous answers
 as defaults).
 
@@ -54,7 +54,7 @@ as defaults).
 | `log_dir` | `~/osxphotos_logs` | per-run logs + export report CSVs |
 | `smb_user` / `smb_pass` | — | SMB credentials |
 | `sync_interval_seconds` | `18000` (5h) | launchd `StartInterval` |
-| `power` | `off` | `off` / `on` / `auto` (auto = toggle `SleepDisabled` during runs; needs the sudoers rule printed by `photos-sync power auto`) |
+| `power` | `off` | `off` / `on` / `auto` (auto = toggle `SleepDisabled` during runs; needs the sudoers rule printed by `photo-sync power auto`) |
 
 ## What a sync run does
 
@@ -85,7 +85,7 @@ as defaults).
 
 osxphotos must read the Photos library database, which is TCC-protected.
 When run by launchd, grant **Full Disk Access** to the Python binary
-osxphotos runs under. `install` prints the path and `photos-sync doctor`
+osxphotos runs under. `install` prints the path and `photo-sync doctor`
 checks it (`osxphotos` is a pipx `/bin/sh` wrapper, so the interpreter is on
 line 2, not the shebang):
 
@@ -98,7 +98,7 @@ Access**.
 
 ## Staying awake with the lid closed
 
-`photos-sync power on` sets `pmset -c disablesleep 1` (AC power only) and
+`photo-sync power on` sets `pmset -c disablesleep 1` (AC power only) and
 `pmset -a acwake 1` (wake when power returns). It's sticky across reboots, so
 `power off` to revert. Closed-lid/no-display machines can't cool well — keep
 it on a hard surface, not in a bag. `doctor` warns if `SleepDisabled` is on
