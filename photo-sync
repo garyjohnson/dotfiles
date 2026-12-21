@@ -657,17 +657,30 @@ def check_power(cfg):
         checks.append(
             Check("power acwake", True, "acwake off (won't wake when power returns)", "photo-sync power on", warn=True)
         )
+    fv = run_cmd(["/usr/bin/fdesetup", "status"])
+    filevault_on = "FileVault is On" in fv.stdout
     auto = run_cmd(["defaults", "read", "/Library/Preferences/com.apple.loginwindow", "autoLoginUser"])
     if auto.returncode != 0:
-        checks.append(
-            Check(
-                "auto-login",
-                True,
-                "autoLoginUser not set — a reboot will not run the LaunchAgent until you log in",
-                "set auto-login: System Settings → Users & Groups → Automatically log in as…",
-                warn=True,
+        if filevault_on:
+            checks.append(
+                Check(
+                    "auto-login",
+                    True,
+                    "FileVault is on — auto-login isn't possible; after a reboot the sync waits for a login",
+                    "accept it (sleep/wake is fine), or disable FileVault for unattended reboots",
+                    warn=True,
+                )
             )
-        )
+        else:
+            checks.append(
+                Check(
+                    "auto-login",
+                    True,
+                    "autoLoginUser not set — a reboot will not run the LaunchAgent until you log in",
+                    "set auto-login: System Settings → Users & Groups → Automatically log in as…",
+                    warn=True,
+                )
+            )
     else:
         checks.append(Check("auto-login", True, f"autoLoginUser={auto.stdout.strip()}"))
     return checks
@@ -715,13 +728,14 @@ def collect_doctor(cfg):
     )
     checks.append(check_mount_point(cfg))
     checks.append(check_server(cfg))
+    mounted = is_mounted(mount_point(cfg))
     checks.append(
         Check(
             "share mounted",
-            is_mounted(mount_point(cfg)),
-            "mounted" if is_mounted(mount_point(cfg)) else "not mounted (fine if idle; run mounts it)",
+            True,
+            "mounted" if mounted else "not mounted (fine if idle; run mounts it)",
             "photo-sync sync",
-            warn=not is_mounted(mount_point(cfg)),
+            warn=not mounted,
         )
     )
     checks.append(check_plist(cfg))
