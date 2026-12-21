@@ -51,9 +51,8 @@ as defaults).
 | `mount_point` | `~/mnt/photos-backup` | where the share is mounted (under `$HOME`, so the CLI can `mkdir -p` it itself — no sudo, and it survives reboots) |
 | `sub_dir` | `osxphotos` | export folder inside the share |
 | `photos_library` | `~/Photos/Photos Library.photoslibrary` | the Photos library |
-| `state_dir` | `~/osxphotos_state` | local state (export DB, lock, NAS alias) |
+| `state_dir` | `~/osxphotos_state` | local state (export DB, lock) |
 | `log_dir` | `~/osxphotos_logs` | per-run logs + export report CSVs |
-| `nas_alias` | `~/osxphotos_state/smb-alias` | Finder alias used by `--retry-nas-alias` for auto-remount (blank to skip) |
 | `smb_user` / `smb_pass` | — | SMB credentials |
 | `sync_interval_seconds` | `18000` (5h) | launchd `StartInterval` |
 | `power` | `off` | `off` / `on` / `auto` (auto = toggle `SleepDisabled` during runs; needs the sudoers rule printed by `photos-sync power auto`) |
@@ -76,23 +75,27 @@ as defaults).
      (kept off the share on purpose; sqlite over SMB is a corruption risk).
      osxphotos warns that the DB is outside the export destination — harmless,
      expected.
-   - `--retry 3`, and `--retry-nas-alias` + `--retry-wait 15` when the Finder
-     alias exists (auto-remount on disconnect)
+   - `--retry 3` for transient file errors
    - `--report ~/osxphotos_logs/export-report-YYYY-MM-DD.csv`
-5. Rotates logs (30 days sync logs, 90 days reports).
+5. If the share dropped mid-export (export failed and the mount is gone),
+   re-mounts and retries the export once — `--update` + the export DB resume
+   where it left off.
+6. Rotates logs (30 days sync logs, 90 days reports).
 
 ## Full Disk Access (required)
 
 osxphotos must read the Photos library database, which is TCC-protected.
 When run by launchd, grant **Full Disk Access** to the Python binary
-osxphotos runs under:
+osxphotos runs under. `install` prints the path and `photos-sync doctor`
+checks it (`osxphotos` is a pipx `/bin/sh` wrapper, so the interpreter is on
+line 2, not the shebang):
 
 ```bash
-head -1 "$(which osxphotos)"
+ls "$HOME/Library/Application Support/pipx/venvs/osxphotos/bin/python"
 ```
 
 Add that binary under **System Settings → Privacy & Security → Full Disk
-Access**. `photos-sync doctor` checks this and tells you the exact path.
+Access**.
 
 ## Staying awake with the lid closed
 

@@ -58,7 +58,6 @@ DEFAULT_CONFIG = {
     "photos_library": "~/Photos/Photos Library.photoslibrary",
     "state_dir": "~/osxphotos_state",
     "log_dir": "~/osxphotos_logs",
-    "nas_alias": "~/osxphotos_state/smb-alias",
     "smb_user": "",
     "smb_pass": "",
     "sync_interval_seconds": 5 * 60 * 60,
@@ -507,17 +506,33 @@ class Check:
 
 
 def osxphotos_python():
-    """The interpreter osxphotos runs under (the one TCC must grant FDA to)."""
+    """The Python interpreter osxphotos runs under (the binary TCC must grant FDA to).
+
+    pipx installs osxphotos as a /bin/sh polyglot wrapper whose second line
+    execs the venv python, so the shebang alone isn't enough.
+    """
     exe = shutil.which("osxphotos")
     if not exe:
         return None
     try:
         with open(exe, "rb") as fh:
-            first = fh.readline().decode("utf-8", "replace").strip()
-        if first.startswith("#!"):
-            return first[2:].strip().split()[0]
+            head = fh.read(512).decode("utf-8", "replace")
     except OSError:
-        pass
+        return None
+    lines = head.splitlines()
+    first = lines[0].strip() if lines else ""
+    if first.startswith("#!"):
+        cand = first[2:].strip().split()[0]
+        if "python" in os.path.basename(cand):
+            return cand
+    # pipx-style sh polyglot: '''exec' "/path/to/venv/bin/python" "$0" "$@"
+    for line in lines[:5]:
+        m = re.search(r'"(/[^"]*python[^"]*)"', line)
+        if m:
+            return m.group(1)
+        m = re.search(r"'(/[^']*python[^']*)'", line)
+        if m:
+            return m.group(1)
     return None
 
 
@@ -858,6 +873,69 @@ def cmd_logs(args):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def ensure_mounted(cfg, log, abort):
+    """Make sure the SMB share is mounted at mount_point(cfg).
+
+    Creates the mount point if needed (it lives under $HOME, so no sudo),
+    waits for server:445 to come up, and retries mount_smbfs.
+    """
+    mp = mount_point(cfg)
+    if is_mounted(mp):
+        log(f"  ✓ already mounted at {mp}")
+        return
+
+    if not mp.exists():
+        try:
+            mp.mkdir(parents=True)
+            log(f"  created mount point {mp}")
+        except OSError as exc:
+            abort(f"mount point missing: {mp} and could not create it: {exc}")
+
+    wait_seconds = int(os.environ.get("SMB_WAIT_SECONDS", "120"))
+    log(f"  waiting for {cfg['server']}:445 (up to {wait_seconds}s)...")
+    waited = 0
+    while True:
+        try:
+            with socket.create_connection((cfg["server"], 445), timeout=5):
+                break
+        except OSError:
+            if waited >= wait_seconds:
+                abort(
+                    f"{cfg['server']}:445 still unreachable after {wait_seconds}s — "
+                    "Wi-Fi not up yet, NAS asleep/off, or hostname not resolving"
+                )
+            time.sleep(10)
+            waited += 10
+            log(f"    {cfg['server']}:445 not reachable yet ({waited}s waited)...")
+    log(f"  ✓ {cfg['server']}:445 reachable after {waited}s")
+
+    attempts = 3
+    rc = 1
+    for attempt in range(1, attempts + 1):
+        log(f"  mounting //{cfg['server']}/{cfg['share']} (attempt {attempt}/{attempts})...")
+        out = run_cmd(
+            [
+                MOUNT_SMBFS,
+                f"//{cfg['smb_user']}:{cfg['smb_pass']}@{cfg['server']}/{cfg['share']}",
+                str(mp),
+            ]
+        )
+        rc = out.returncode
+        if rc == 0:
+            break
+        log(f"  mount_smbfs exited {rc}: {(out.stderr or out.stdout).strip()}")
+        if attempt < attempts:
+            time.sleep(10)
+    if rc != 0:
+        abort(
+            f"mount_smbfs failed for //{cfg['server']}/{cfg['share']} after {attempts} attempts (last exit {rc})"
+        )
+    time.sleep(2)
+    if not is_mounted(mp):
+        abort("mount command ran but share did not appear in mount list")
+    log(f"  ✓ mounted at {mp}")
+
+
 def cmd_run(args):
     cfg = load_config()
 
@@ -908,57 +986,7 @@ def cmd_run(args):
         # pre-flight 2: SMB mount
         log("[2/3] SMB share...")
         mp = mount_point(cfg)
-        if is_mounted(mp):
-            log(f"  ✓ already mounted at {mp}")
-        else:
-            if not mp.exists():
-                try:
-                    mp.mkdir(parents=True)
-                    log(f"  created mount point {mp}")
-                except OSError as exc:
-                    abort(f"mount point missing: {mp} and could not create it: {exc}")
-
-            wait_seconds = int(os.environ.get("SMB_WAIT_SECONDS", "120"))
-            log(f"  waiting for {cfg['server']}:445 (up to {wait_seconds}s)...")
-            waited = 0
-            while True:
-                try:
-                    with socket.create_connection((cfg["server"], 445), timeout=5):
-                        break
-                except OSError:
-                    if waited >= wait_seconds:
-                        abort(
-                            f"{cfg['server']}:445 still unreachable after {wait_seconds}s — "
-                            "Wi-Fi not up yet, NAS asleep/off, or hostname not resolving"
-                        )
-                    time.sleep(10)
-                    waited += 10
-                    log(f"    {cfg['server']}:445 not reachable yet ({waited}s waited)...")
-            log(f"  ✓ {cfg['server']}:445 reachable after {waited}s")
-
-            attempts = 3
-            rc = 1
-            for attempt in range(1, attempts + 1):
-                log(f"  mounting //{cfg['server']}/{cfg['share']} (attempt {attempt}/{attempts})...")
-                out = run_cmd(
-                    [
-                        MOUNT_SMBFS,
-                        f"//{cfg['smb_user']}:{cfg['smb_pass']}@{cfg['server']}/{cfg['share']}",
-                        str(mp),
-                    ]
-                )
-                rc = out.returncode
-                if rc == 0:
-                    break
-                log(f"  mount_smbfs exited {rc}: {(out.stderr or out.stdout).strip()}")
-                if attempt < attempts:
-                    time.sleep(10)
-            if rc != 0:
-                abort(f"mount_smbfs failed for //{cfg['server']}/{cfg['share']} after {attempts} attempts (last exit {rc})")
-            time.sleep(2)
-            if not is_mounted(mp):
-                abort("mount command ran but share did not appear in mount list")
-            log(f"  ✓ mounted at {mp}")
+        ensure_mounted(cfg, log, abort)
 
         # pre-flight 3: osxphotos
         log("[3/3] osxphotos...")
@@ -977,38 +1005,6 @@ def cmd_run(args):
         dest = export_dir(cfg)
         log(f"Exporting to {dest} ...")
         dest.mkdir(parents=True, exist_ok=True)
-
-        # best-effort Finder alias for --retry-nas-alias
-        nas_alias = cfg.get("nas_alias")
-        alias_path = expand(nas_alias) if nas_alias else None
-        if alias_path and not alias_path.exists():
-            log(f"  creating Finder alias at {alias_path} (best-effort)...")
-            alias_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_dir = pathlib.Path(
-                subprocess.run(
-                    ["mktemp", "-d", str(alias_path.parent / ".alias-XXXX")],
-                    capture_output=True,
-                    text=True,
-                ).stdout.strip()
-            )
-            script = (
-                f'tell application "Finder" to make alias file to '
-                f'(POSIX file "{dest}") at (POSIX file "{tmp_dir}/")'
-            )
-            out = run_cmd(["osascript", "-e", script])
-            if out.returncode == 0:
-                created = next(
-                    (p for p in tmp_dir.iterdir() if p.name != ".DS_Store"), None
-                )
-                if created:
-                    created.rename(alias_path)
-                    log(f"  ✓ Finder alias created at {alias_path}")
-                else:
-                    log("  ⚠ alias creation produced no file; using plain --retry")
-            else:
-                log("  ⚠ could not create Finder alias automatically.")
-                log(f"    Manually: Finder → right-click '{dest}' → Make Alias, move it to '{alias_path}'")
-            shutil.rmtree(tmp_dir, ignore_errors=True)
 
         osx_args = [
             "export",
@@ -1029,11 +1025,6 @@ def cmd_run(args):
             "--report",
             str(ldir / f"export-report-{datetime.now():%Y-%m-%d}.csv"),
         ]
-        if alias_path and alias_path.exists():
-            osx_args += ["--retry-nas-alias", str(alias_path), "--retry-wait", "15"]
-            log("  using --retry-nas-alias (auto-remount enabled)")
-        else:
-            log("  using plain --retry (no NAS alias)")
 
         cmd = ["osxphotos"] + osx_args
         if pathlib.Path(CAFFEINATE).exists():
@@ -1041,6 +1032,20 @@ def cmd_run(args):
 
         proc = subprocess.run(cmd)
         exit_code = proc.returncode
+
+        # If the share dropped mid-export, re-mount and retry the export once.
+        # Everything is incremental (--update + exportdb), so the retry resumes
+        # where it left off. Deterministic replacement for the old Finder-alias
+        # auto-remount (no Finder/TCC dependency).
+        if exit_code != 0 and not is_mounted(mp):
+            log("  ⚠ share disappeared during export — re-mounting and retrying once...")
+            try:
+                ensure_mounted(cfg, log, abort)
+            except SystemExit:
+                raise
+            log("  retrying export...")
+            exit_code = subprocess.run(cmd).returncode
+
         print("==========================================")
         log(f"osxphotos exited with code: {exit_code}")
         log(f"Finished: {datetime.now()}")
@@ -1094,7 +1099,11 @@ def cmd_sync(args):
 
 
 def ask(prompt, default=None, secret=False):
-    suffix = f" [{default}]" if default else ""
+    # never render a secret default in the prompt — it would be echoed in plaintext
+    if secret:
+        suffix = " [saved — Enter to keep]" if default else ""
+    else:
+        suffix = f" [{default}]" if default else ""
     while True:
         try:
             if secret:
@@ -1188,10 +1197,6 @@ def cmd_install(args):
         "Local mount point (must be under your home dir)", cfg.get("mount_point") or DEFAULT_CONFIG["mount_point"]
     )
     cfg["sub_dir"] = ask("Export subfolder", cfg.get("sub_dir") or DEFAULT_CONFIG["sub_dir"])
-    cfg["nas_alias"] = ask(
-        "Finder alias for auto-remount (blank to skip)",
-        cfg.get("nas_alias") or "",
-    )
     cfg["smb_user"] = ask("SMB username", cfg.get("smb_user") or None)
     cfg["smb_pass"] = ask("SMB password", cfg.get("smb_pass") or None, secret=True)
     interval_hours = ask(
