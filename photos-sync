@@ -1,0 +1,1465 @@
+#!/usr/bin/python3
+"""photos-sync — manage the osxphotos → SMB photo backup on this Mac.
+
+Single-machine CLI: wraps `osxphotos export` (idempotent, incremental), mounts
+the SMB share, and installs/manages the launchd LaunchAgent that runs it.
+
+Subcommands:
+  status      what it's doing, progress, errors (local only, never touches the network)
+  doctor      full diagnostics, prints the fix for anything broken
+  logs        tail the sync logs, or inspect/query the export report CSVs
+  sync        kick off a run now via launchd (no overlap possible)
+  run         the worker (what launchd invokes; also runnable by hand)
+  install     interactive setup: config, mount point, LaunchAgent
+  uninstall   remove the LaunchAgent (keeps config/state)
+  power       lid-closed / no-display sleep settings (pmset)
+  config      show the effective configuration
+
+Stdlib only, Python 3.9+. Config lives in ~/.config/photos-sync/config.json
+(0600, it holds the SMB password).
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import fcntl
+import json
+import os
+import pathlib
+import plistlib
+import re
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+LABEL = "com.garyjohnson.osxphotos-backup"
+HOME = pathlib.Path.home()
+REPO_DIR = pathlib.Path(__file__).resolve().parent
+CONFIG_DIR = HOME / ".config" / "photos-sync"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+PLIST_PATH = HOME / "Library" / "LaunchAgents" / (LABEL + ".plist")
+SUDOERS_FILE = pathlib.Path("/etc/sudoers.d/photos-sync")
+LEGACY_BIN_DIR = HOME / ".local" / "bin"
+LEGACY_BIN_NAMES = ("photos-logs.sh", "photos-sync-now.sh", "sync-osxphotos-backup.sh")
+LEGACY_CREDS_DIR = HOME / ".config" / "osxphotos-backup"
+PMSET = "/usr/bin/pmset"
+CAFFEINATE = "/usr/bin/caffeinate"
+MOUNT_SMBFS = "/sbin/mount_smbfs"
+
+DEFAULT_CONFIG = {
+    "server": "",
+    "share": "",
+    "mount_point": "~/mnt/photos-backup",
+    "sub_dir": "osxphotos",
+    "photos_library": "~/Photos/Photos Library.photoslibrary",
+    "state_dir": "~/osxphotos_state",
+    "log_dir": "~/osxphotos_logs",
+    "nas_alias": "~/osxphotos_state/smb-alias",
+    "smb_user": "",
+    "smb_pass": "",
+    "sync_interval_seconds": 5 * 60 * 60,
+    "power": "off",  # off | on | auto
+}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# helpers
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def expand(value):
+    return pathlib.Path(os.path.expanduser(str(value)))
+
+
+def export_db_path(cfg):
+    return expand(cfg["state_dir"]) / "osxphotos_export.db"
+
+
+def mount_point(cfg):
+    return expand(cfg["mount_point"])
+
+
+def export_dir(cfg):
+    return mount_point(cfg) / cfg["sub_dir"]
+
+
+def log_dir(cfg):
+    return expand(cfg["log_dir"])
+
+
+def state_dir(cfg):
+    return expand(cfg["state_dir"])
+
+
+def lock_path(cfg):
+    return state_dir(cfg) / "sync.lock"
+
+
+def load_config(required=True):
+    if not CONFIG_FILE.exists():
+        if required:
+            sys.exit(
+                f"no config at {CONFIG_FILE} — run: {REPO_DIR / 'photos-sync'} install"
+            )
+        return dict(DEFAULT_CONFIG)
+    with open(CONFIG_FILE) as fh:
+        cfg = json.load(fh)
+    merged = dict(DEFAULT_CONFIG)
+    merged.update(cfg)
+    return merged
+
+
+def save_config(cfg):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_FILE.with_suffix(".tmp")
+    with open(tmp, "w") as fh:
+        json.dump(cfg, fh, indent=2)
+        fh.write("\n")
+    os.chmod(tmp, 0o600)
+    tmp.replace(CONFIG_FILE)
+
+
+def run_cmd(cmd, check=False, capture=True, timeout=None):
+    """Run a command, returning CompletedProcess (text mode)."""
+    return subprocess.run(
+        cmd,
+        capture_output=capture,
+        text=True,
+        check=check,
+        timeout=timeout,
+    )
+
+
+def launchd_print():
+    """Parse `launchctl print gui/$UID/<label>` into a dict, or None if not loaded."""
+    out = run_cmd(["launchctl", "print", f"gui/{os.getuid()}/{LABEL}"])
+    if out.returncode != 0:
+        return None
+    info = {}
+    for line in out.stdout.splitlines():
+        m = re.match(r"\s*(state|pid|last exit code|runs)\s*=\s*(.+?)\s*$", line)
+        if m:
+            info[m.group(1)] = m.group(2)
+    return info
+
+
+def read_lock(cfg):
+    """Return (pid, start_epoch) if some process currently holds the lock, else None."""
+    path = lock_path(cfg)
+    if not path.exists():
+        return None
+    try:
+        fh = open(path, "a+")
+    except OSError:
+        return None
+    try:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            # someone holds it — read their pid/start time
+            try:
+                parts = path.read_text().split()
+                return int(parts[0]), float(parts[1])
+            except (ValueError, IndexError, OSError):
+                return os.getpid(), time.time()
+        # we got the lock => nobody held it
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        return None
+    finally:
+        fh.close()
+
+
+def acquire_lock(cfg):
+    """Kernel-released exclusive lock. Returns an open file handle or None."""
+    state_dir(cfg).mkdir(parents=True, exist_ok=True)
+    fh = open(lock_path(cfg), "a+")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    fh.seek(0)
+    fh.truncate()
+    fh.write(f"{os.getpid()} {int(time.time())}\n")
+    fh.flush()
+    return fh
+
+
+def is_mounted(mp):
+    out = run_cmd(["mount"])
+    return any(f" on {mp} " in line for line in out.stdout.splitlines())
+
+
+def fmt_elapsed(seconds):
+    seconds = int(max(0, seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m{seconds % 60:02d}s"
+    return f"{seconds // 3600}h{(seconds % 3600) // 60:02d}m"
+
+
+def mask_secret(value):
+    if not value:
+        return "(unset)"
+    return value[:2] + "…" + value[-2:] if len(value) > 5 else "…"
+
+
+def truthy(value):
+    return str(value).strip().lower() in ("1", "true", "yes")
+
+
+def latest_report(cfg):
+    files = sorted(log_dir(cfg).glob("export-report-*.csv"))
+    return files[-1] if files else None
+
+
+def read_report(path):
+    """Return (total_rows, error_rows) for an osxphotos report CSV."""
+    total = 0
+    errors = 0
+    try:
+        with open(path, newline="") as fh:
+            for row in csv.DictReader(fh):
+                total += 1
+                if truthy(row.get("error")) or truthy(row.get("missing")):
+                    errors += 1
+    except OSError:
+        return None, None
+    return total, errors
+
+
+def library_total(cfg, use_cache=True):
+    """Total assets in the Photos library (needs Photos access). Cached on disk."""
+    cache = state_dir(cfg) / "library_total.json"
+    if use_cache and cache.exists():
+        try:
+            data = json.loads(cache.read_text())
+            if time.time() - data.get("ts", 0) < 7 * 24 * 3600:
+                return data["count"], data.get("ts")
+        except (OSError, ValueError, KeyError):
+            pass
+    try:
+        out = run_cmd(
+            [
+                "osxphotos",
+                "query",
+                "--count",
+                "--library",
+                str(expand(cfg["photos_library"])),
+            ],
+            timeout=120,
+        )
+        if out.returncode == 0:
+            count = int(out.stdout.strip().split()[-1])
+            state_dir(cfg).mkdir(parents=True, exist_ok=True)
+            cache.write_text(json.dumps({"count": count, "ts": time.time()}))
+            return count, time.time()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    if cache.exists():
+        try:
+            data = json.loads(cache.read_text())
+            return data["count"], data.get("ts")
+        except (OSError, ValueError, KeyError):
+            pass
+    return None, None
+
+
+def exported_count(cfg):
+    db = export_db_path(cfg)
+    if not db.exists():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+        try:
+            row = conn.execute("select count(distinct uuid) from files").fetchone()
+            return row[0] if row else 0
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+
+
+def last_db_run(cfg):
+    db = export_db_path(cfg)
+    if not db.exists():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+        try:
+            row = conn.execute(
+                "select datetime, args from runs order by id desc limit 1"
+            ).fetchone()
+            return {"datetime": row[0], "args": row[1]} if row else None
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+
+
+def newest_sync_log(cfg):
+    files = sorted(log_dir(cfg).glob("sync-*.log"), key=lambda p: p.stat().st_mtime)
+    return files[-1] if files else None
+
+
+def parse_sync_log(path):
+    """Extract start/finish/exit from a sync log."""
+    info = {"path": path, "started": None, "finished": None, "exit": None, "tail": ""}
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return info
+    for line in text.splitlines():
+        m = re.search(r"sync started: (.+)$", line)
+        if m and info["started"] is None:
+            info["started"] = m.group(1).strip()
+        m = re.search(r"osxphotos exited with code: (\d+)", line)
+        if m:
+            info["exit"] = int(m.group(1))
+        m = re.search(r"Finished: (.+)$", line)
+        if m:
+            info["finished"] = m.group(1).strip()
+    info["tail"] = "\n".join(text.splitlines()[-15:])
+    return info
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# status
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def collect_status(cfg):
+    st = {}
+    st["config"] = str(CONFIG_FILE)
+    st["launchd"] = launchd_print()
+    st["launchd_loaded"] = st["launchd"] is not None
+    st["plist_installed"] = PLIST_PATH.exists()
+
+    holder = read_lock(cfg)
+    st["running"] = None
+    if holder:
+        pid, started = holder
+        st["running"] = {
+            "pid": pid,
+            "started": datetime.fromtimestamp(started).strftime("%Y-%m-%d %H:%M:%S"),
+            "elapsed_seconds": int(time.time() - started),
+        }
+
+    logf = newest_sync_log(cfg)
+    st["last_log"] = parse_sync_log(logf) if logf else None
+
+    st["exported"] = exported_count(cfg)
+    total, total_ts = library_total(cfg)
+    st["library_total"] = total
+    st["library_total_cached_at"] = (
+        datetime.fromtimestamp(total_ts).strftime("%Y-%m-%d %H:%M") if total_ts else None
+    )
+    if total is not None and st["exported"] is not None:
+        st["remaining"] = max(0, total - st["exported"])
+        st["percent"] = round(100.0 * st["exported"] / total, 1) if total else None
+    else:
+        st["remaining"] = None
+        st["percent"] = None
+
+    rep = latest_report(cfg)
+    if rep:
+        rows, errs = read_report(rep)
+        st["report"] = {
+            "path": str(rep),
+            "rows": rows,
+            "errors": errs,
+        }
+    else:
+        st["report"] = None
+
+    st["mounted"] = is_mounted(mount_point(cfg))
+    st["last_db_run"] = last_db_run(cfg)
+    return st
+
+
+def print_status(cfg, st):
+    print(f"photos-sync status  ({st['config']})")
+    print()
+
+    if st["running"]:
+        r = st["running"]
+        print(
+            f"  RUNNING    pid {r['pid']} since {r['started']} ({fmt_elapsed(r['elapsed_seconds'])})"
+        )
+    else:
+        print("  idle")
+
+    if st["launchd_loaded"]:
+        ld = st["launchd"]
+        state = ld.get("state", "?")
+        last = ld.get("last exit code", "?")
+        runs = ld.get("runs", "?")
+        print(f"  launchd    loaded · state={state} · last exit={last} · runs={runs}")
+    else:
+        print("  launchd    NOT LOADED (run: photos-sync doctor)")
+
+    ll = st["last_log"]
+    if ll:
+        started = ll["started"] or "?"
+        finished = ll["finished"]
+        exit_code = ll["exit"]
+        if exit_code is None and st["running"]:
+            status = "in progress"
+        elif exit_code == 0:
+            status = "ok"
+        elif exit_code is None:
+            status = "unknown (log truncated?)"
+        else:
+            status = f"FAILED (exit {exit_code})"
+        print(f"  last run   {started} → {finished or '…'}  {status}")
+    else:
+        print("  last run   never")
+
+    if st["exported"] is not None:
+        line = f"  exported   {st['exported']:,} assets"
+        if st["library_total"]:
+            line += f" of {st['library_total']:,} in library ({st['percent']}%)"
+            line += f" — {st['remaining']:,} remaining"
+        print(line)
+        if st["library_total_cached_at"]:
+            print(f"             library total cached at {st['library_total_cached_at']}")
+    else:
+        print("  exported   (no export database yet)")
+
+    if st["report"] and st["report"]["rows"] is not None:
+        r = st["report"]
+        flag = "" if not r["errors"] else "  ← errors!"
+        print(
+            f"  last report {pathlib.Path(r['path']).name}: {r['rows']} rows, {r['errors']} errors{flag}"
+        )
+
+    print(f"  share      {'mounted at ' + str(mount_point(cfg)) if st['mounted'] else 'not mounted'}")
+
+    if st["running"]:
+        print()
+        print("  live tail:")
+        for line in (st["last_log"]["tail"].splitlines() if st["last_log"] else []):
+            print(f"    {line}")
+
+    problems = status_problems(st)
+    if problems:
+        print()
+        print("  ⚠ " + "; ".join(problems))
+        print("    run: photos-sync doctor")
+
+
+def status_problems(st):
+    problems = []
+    if not st["plist_installed"]:
+        problems.append("LaunchAgent plist not installed")
+    if not st["launchd_loaded"]:
+        problems.append("LaunchAgent not loaded")
+    elif st["launchd"].get("last exit code", "0") not in ("0", "never"):
+        problems.append(f"last launchd exit code {st['launchd'].get('last exit code')}")
+    if st["last_log"] and st["last_log"]["exit"] not in (0, None):
+        problems.append(f"last sync failed (exit {st['last_log']['exit']})")
+    if st["report"] and st["report"]["errors"]:
+        problems.append(f"{st['report']['errors']} errors in last report")
+    return problems
+
+
+def cmd_status(args):
+    cfg = load_config()
+    if args.watch:
+        try:
+            while True:
+                os.system("clear")
+                print_status(cfg, collect_status(cfg))
+                time.sleep(args.interval)
+        except KeyboardInterrupt:
+            return 0
+    st = collect_status(cfg)
+    if args.json:
+        print(json.dumps(st, indent=2, default=str))
+    else:
+        print_status(cfg, st)
+    return 0
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# doctor
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class Check:
+    def __init__(self, name, ok, detail="", fix="", warn=False):
+        self.name = name
+        self.ok = ok
+        self.detail = detail
+        self.fix = fix
+        self.warn = warn
+
+    @property
+    def level(self):
+        if self.ok and self.warn:
+            return "WARN"
+        return "OK" if self.ok else "FAIL"
+
+
+def osxphotos_python():
+    """The interpreter osxphotos runs under (the one TCC must grant FDA to)."""
+    exe = shutil.which("osxphotos")
+    if not exe:
+        return None
+    try:
+        with open(exe, "rb") as fh:
+            first = fh.readline().decode("utf-8", "replace").strip()
+        if first.startswith("#!"):
+            return first[2:].strip().split()[0]
+    except OSError:
+        pass
+    return None
+
+
+def check_fda(cfg):
+    """Can the osxphotos interpreter read Photos.sqlite? (TCC Full Disk Access)"""
+    db = expand(cfg["photos_library"]) / "database" / "Photos.sqlite"
+    if not db.exists():
+        return Check("Photos access", False, f"Photos.sqlite not found at {db}", "check photos_library path")
+    py = osxphotos_python()
+    if not py:
+        return Check("Photos access", False, "osxphotos not found on PATH", "brew install pipx && pipx install osxphotos")
+    probe = (
+        "import sys\n"
+        "try:\n"
+        "    open(sys.argv[1], 'rb').read(1)\n"
+        "except Exception as e:\n"
+        "    print(type(e).__name__, e); sys.exit(1)\n"
+    )
+    try:
+        out = run_cmd([py, "-c", probe, str(db)], timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return Check("Photos access", False, f"probe failed: {exc}", "")
+    if out.returncode == 0:
+        return Check("Photos access", True, "Photos.sqlite readable by osxphotos python")
+    return Check(
+        "Photos access",
+        False,
+        f"cannot read Photos.sqlite: {out.stdout.strip() or out.stderr.strip()}",
+        f"grant Full Disk Access to {py} in System Settings → Privacy & Security",
+    )
+
+
+def check_mount_point(cfg):
+    mp = mount_point(cfg)
+    if mp.exists():
+        return Check("mount point", True, str(mp))
+    # find the nearest existing ancestor; if we can write there, mkdir -p works
+    parent = mp.parent
+    while not parent.exists() and parent != parent.parent:
+        parent = parent.parent
+    if os.access(parent, os.W_OK):
+        return Check(
+            "mount point",
+            False,
+            f"{mp} does not exist (creatable — doctor --fix creates it)",
+            f"photos-sync doctor --fix  (mkdir -p {mp})",
+        )
+    return Check(
+        "mount point",
+        False,
+        f"{mp} does not exist and {parent} is not writable",
+        f"mkdir -p {mp}",
+    )
+
+
+def check_server(cfg):
+    host, port = cfg["server"], 445
+    if not host:
+        return Check("server", False, "server not configured", "photos-sync install")
+    try:
+        with socket.create_connection((host, port), timeout=5):
+            return Check("server", True, f"{host}:{port} reachable")
+    except OSError as exc:
+        return Check("server", False, f"{host}:{port} unreachable ({exc})", "check the NAS / hostname / network")
+
+
+def check_plist(cfg):
+    if not PLIST_PATH.exists():
+        return Check("LaunchAgent plist", False, f"{PLIST_PATH} missing", "photos-sync install")
+    try:
+        with open(PLIST_PATH, "rb") as fh:
+            pl = plistlib.load(fh)
+    except Exception as exc:  # noqa: BLE001
+        return Check("LaunchAgent plist", False, f"unreadable: {exc}", "photos-sync install")
+    prog = pl.get("ProgramArguments", [])
+    expected = str(REPO_DIR / "photos-sync")
+    if expected not in prog:
+        return Check(
+            "LaunchAgent plist",
+            False,
+            f"plist points at {prog} — expected {expected}",
+            "photos-sync install",
+        )
+    return Check("LaunchAgent plist", True, f"installed, runs `{prog[-1]}`")
+
+
+def check_power(cfg):
+    out = run_cmd([PMSET, "-g"])
+    text = out.stdout
+    sleep_disabled = bool(re.search(r"SleepDisabled\s+1", text))
+    mode = cfg.get("power", "off")
+    checks = []
+    if mode == "off" and sleep_disabled:
+        checks.append(
+            Check(
+                "power",
+                True,
+                "SleepDisabled is ON but power mode is off",
+                "photos-sync power off",
+                warn=True,
+            )
+        )
+    elif mode in ("on", "auto") and not sleep_disabled:
+        checks.append(
+            Check(
+                "power",
+                True,
+                f"power mode {mode} but SleepDisabled is OFF",
+                "photos-sync power on",
+                warn=True,
+            )
+        )
+    else:
+        checks.append(Check("power", True, f"mode={mode}, SleepDisabled={'on' if sleep_disabled else 'off'}"))
+    if not re.search(r"acwake\s+1", out.stdout):
+        checks.append(
+            Check("power acwake", True, "acwake off (won't wake when power returns)", "photos-sync power on", warn=True)
+        )
+    auto = run_cmd(["defaults", "read", "/Library/Preferences/com.apple.loginwindow", "autoLoginUser"])
+    if auto.returncode != 0:
+        checks.append(
+            Check(
+                "auto-login",
+                True,
+                "autoLoginUser not set — a reboot will not run the LaunchAgent until you log in",
+                "set auto-login (System Settings → Users & Groups) or run setup-llm-server-macos-headless.sh's approach",
+                warn=True,
+            )
+        )
+    else:
+        checks.append(Check("auto-login", True, f"autoLoginUser={auto.stdout.strip()}"))
+    return checks
+
+
+def collect_doctor(cfg):
+    checks = []
+
+    checks.append(
+        Check("config", CONFIG_FILE.exists(), str(CONFIG_FILE) if CONFIG_FILE.exists() else "missing", "photos-sync install")
+    )
+    if CONFIG_FILE.exists():
+        mode = oct(CONFIG_FILE.stat().st_mode & 0o777)
+        checks.append(
+            Check(
+                "config perms",
+                mode == "0o600",
+                f"mode {mode}" + ("" if mode == "0o600" else " (should be 0600 — holds SMB password)"),
+                f"chmod 600 {CONFIG_FILE}",
+                warn=mode != "0o600",
+            )
+        )
+    checks.append(
+        Check(
+            "credentials",
+            bool(cfg.get("smb_user") and cfg.get("smb_pass")),
+            "SMB user/pass set" if cfg.get("smb_user") and cfg.get("smb_pass") else "missing smb_user/smb_pass",
+            "photos-sync install",
+        )
+    )
+
+    lib = expand(cfg["photos_library"])
+    checks.append(Check("Photos library", lib.is_dir(), str(lib), "check photos_library in config"))
+    checks.append(
+        Check(
+            "Photos.sqlite",
+            (lib / "database" / "Photos.sqlite").is_file(),
+            str(lib / "database" / "Photos.sqlite"),
+            "wrong library path?",
+        )
+    )
+    checks.append(check_fda(cfg))
+    checks.append(
+        Check("osxphotos", bool(shutil.which("osxphotos")), shutil.which("osxphotos") or "not on PATH", "pipx install osxphotos")
+    )
+    checks.append(check_mount_point(cfg))
+    checks.append(check_server(cfg))
+    checks.append(
+        Check(
+            "share mounted",
+            is_mounted(mount_point(cfg)),
+            "mounted" if is_mounted(mount_point(cfg)) else "not mounted (fine if idle; run mounts it)",
+            "photos-sync sync",
+            warn=True,
+        )
+    )
+    checks.append(check_plist(cfg))
+    checks.append(
+        Check(
+            "LaunchAgent loaded",
+            launchd_print() is not None,
+            "loaded" if launchd_print() is not None else "not loaded",
+            f"launchctl bootstrap gui/{os.getuid()} {PLIST_PATH}",
+        )
+    )
+    holder = read_lock(cfg)
+    checks.append(
+        Check(
+            "sync lock",
+            holder is None,
+            f"running pid {holder[0]}" if holder else "free",
+            "",
+            warn=holder is not None,
+        )
+    )
+    if is_mounted(mount_point(cfg)) and export_dir(cfg).is_dir():
+        stale = export_dir(cfg) / "osxphotos_export.db"
+        checks.append(
+            Check(
+                "stale export db on share",
+                not stale.exists(),
+                f"{stale} exists — ignored, local db is authoritative" if stale.exists() else "none",
+                f"rm {stale}",
+                warn=stale.exists(),
+            )
+        )
+        try:
+            usage = shutil.disk_usage(mount_point(cfg))
+            free_gb = usage.free / (1024 ** 3)
+            checks.append(
+                Check(
+                    "share free space",
+                    free_gb > 5,
+                    f"{free_gb:.1f} GB free",
+                    "free space on the NAS",
+                    warn=free_gb <= 5,
+                )
+            )
+        except OSError:
+            pass
+    checks.extend(check_power(cfg))
+    return checks
+
+
+def cmd_doctor(args):
+    cfg = load_config(required=False)
+    checks = collect_doctor(cfg)
+    if args.json:
+        print(
+            json.dumps(
+                [
+                    {"name": c.name, "level": c.level, "detail": c.detail, "fix": c.fix}
+                    for c in checks
+                ],
+                indent=2,
+            )
+        )
+    else:
+        for c in checks:
+            print(f"  [{c.level:4}] {c.name:24} {c.detail}")
+            if not c.ok and c.fix:
+                print(f"         → {c.fix}")
+
+    if args.fix:
+        if not CONFIG_FILE.exists():
+            print("\ncannot fix: no config yet — run photos-sync install")
+            return 1
+        mp = mount_point(cfg)
+        if not mp.exists():
+            ancestor = mp.parent
+            while not ancestor.exists() and ancestor != ancestor.parent:
+                ancestor = ancestor.parent
+            if os.access(ancestor, os.W_OK):
+                mp.mkdir(parents=True)
+                print(f"\nfixed: created mount point {mp}")
+        if PLIST_PATH.exists() and launchd_print() is None:
+            out = run_cmd(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(PLIST_PATH)])
+            if out.returncode == 0:
+                print("fixed: bootstrapped LaunchAgent")
+            else:
+                print(f"could not bootstrap LaunchAgent: {out.stderr.strip()}")
+
+    return 1 if any(c.level == "FAIL" for c in checks) else 0
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# logs
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def cmd_logs(args):
+    cfg = load_config()
+    ldir = log_dir(cfg)
+    if not ldir.is_dir():
+        print(f"no log directory yet: {ldir}", file=sys.stderr)
+        return 1
+
+    if args.report is not None or args.errors:
+        if args.report is not None and args.report != "":
+            path = ldir / f"export-report-{args.report}.csv"
+        else:
+            path = latest_report(cfg)
+        if not path or not path.exists():
+            print("no export report found", file=sys.stderr)
+            return 1
+        rows = 0
+        shown = 0
+        with open(path, newline="") as fh:
+            reader = csv.DictReader(fh)
+            for row in reader:
+                rows += 1
+                bad = truthy(row.get("error")) or truthy(row.get("missing"))
+                if args.errors and not bad:
+                    continue
+                if args.errors:
+                    print(
+                        f"{row.get('datetime', '')}  {row.get('filename', '')}  "
+                        f"error={row.get('error', '')}  missing={row.get('missing', '')}"
+                    )
+                    shown += 1
+        if args.errors:
+            print(f"\n{shown} problem rows out of {rows} in {path.name}")
+        else:
+            print(f"{path}: {rows} rows")
+        return 0
+
+    if args.launchd:
+        target = ldir / "launchd.log"
+    else:
+        files = sorted(ldir.glob("sync-*.log"), key=lambda p: p.stat().st_mtime)
+        target = files[-1] if files else None
+    if not target or not target.exists():
+        print("no logs found", file=sys.stderr)
+        return 1
+
+    if args.follow:
+        print(f"Following: {target}")
+        sys.stdout.flush()
+        os.execv("/usr/bin/tail", ["tail", "-f", str(target)])
+    print(f"==> {target} <==")
+    text = target.read_text(errors="replace").splitlines()
+    for line in text[-args.lines :]:
+        print(line)
+    return 0
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# run (the worker)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def cmd_run(args):
+    cfg = load_config()
+
+    sdir = state_dir(cfg)
+    ldir = log_dir(cfg)
+    sdir.mkdir(parents=True, exist_ok=True)
+    ldir.mkdir(parents=True, exist_ok=True)
+
+    lock = acquire_lock(cfg)
+    if lock is None:
+        holder = read_lock(cfg)
+        if holder:
+            print(f"another sync is already running (pid {holder[0]}) — skipping")
+        else:
+            print("another sync is already running — skipping")
+        return 0
+
+    log_file = ldir / f"sync-{datetime.now():%Y-%m-%d_%H%M%S}.log"
+    log_fh = open(log_file, "a")
+    os.dup2(log_fh.fileno(), 1)
+    os.dup2(log_fh.fileno(), 2)
+
+    def log(msg):
+        print(f"[{datetime.now():%H:%M:%S}] {msg}", flush=True)
+
+    def abort(msg):
+        log(f"ABORT: {msg}")
+        sys.exit(1)
+
+    print("==========================================")
+    print(f"photos-sync started: {datetime.now()}")
+    print("==========================================", flush=True)
+
+    try:
+        # credentials
+        if not cfg.get("smb_user") or not cfg.get("smb_pass"):
+            abort(f"missing smb_user/smb_pass in {CONFIG_FILE} (run photos-sync install)")
+
+        # pre-flight 1: Photos library
+        log("[1/3] Checking Photos library...")
+        lib = expand(cfg["photos_library"])
+        if not lib.is_dir():
+            abort(f"Photos library not found at [{lib}]")
+        if not (lib / "database" / "Photos.sqlite").is_file():
+            abort(f"Photos.sqlite missing under {lib} — wrong library or unmounted drive")
+        log("  ✓ library present")
+
+        # pre-flight 2: SMB mount
+        log("[2/3] SMB share...")
+        mp = mount_point(cfg)
+        if is_mounted(mp):
+            log(f"  ✓ already mounted at {mp}")
+        else:
+            if not mp.exists():
+                try:
+                    mp.mkdir(parents=True)
+                    log(f"  created mount point {mp}")
+                except OSError as exc:
+                    abort(f"mount point missing: {mp} and could not create it: {exc}")
+
+            wait_seconds = int(os.environ.get("SMB_WAIT_SECONDS", "120"))
+            log(f"  waiting for {cfg['server']}:445 (up to {wait_seconds}s)...")
+            waited = 0
+            while True:
+                try:
+                    with socket.create_connection((cfg["server"], 445), timeout=5):
+                        break
+                except OSError:
+                    if waited >= wait_seconds:
+                        abort(
+                            f"{cfg['server']}:445 still unreachable after {wait_seconds}s — "
+                            "Wi-Fi not up yet, NAS asleep/off, or hostname not resolving"
+                        )
+                    time.sleep(10)
+                    waited += 10
+                    log(f"    {cfg['server']}:445 not reachable yet ({waited}s waited)...")
+            log(f"  ✓ {cfg['server']}:445 reachable after {waited}s")
+
+            attempts = 3
+            rc = 1
+            for attempt in range(1, attempts + 1):
+                log(f"  mounting //{cfg['server']}/{cfg['share']} (attempt {attempt}/{attempts})...")
+                out = run_cmd(
+                    [
+                        MOUNT_SMBFS,
+                        f"//{cfg['smb_user']}:{cfg['smb_pass']}@{cfg['server']}/{cfg['share']}",
+                        str(mp),
+                    ]
+                )
+                rc = out.returncode
+                if rc == 0:
+                    break
+                log(f"  mount_smbfs exited {rc}: {(out.stderr or out.stdout).strip()}")
+                if attempt < attempts:
+                    time.sleep(10)
+            if rc != 0:
+                abort(f"mount_smbfs failed for //{cfg['server']}/{cfg['share']} after {attempts} attempts (last exit {rc})")
+            time.sleep(2)
+            if not is_mounted(mp):
+                abort("mount command ran but share did not appear in mount list")
+            log(f"  ✓ mounted at {mp}")
+
+        # pre-flight 3: osxphotos
+        log("[3/3] osxphotos...")
+        if not shutil.which("osxphotos"):
+            abort("osxphotos not found in PATH (pipx install osxphotos)")
+        ver = run_cmd(["osxphotos", "--version"]).stdout.strip() or "osxphotos"
+        log(f"  ✓ {ver}")
+
+        # power: toggle SleepDisabled for the duration of the run if mode=auto
+        power_auto = cfg.get("power") == "auto"
+        if power_auto:
+            out = run_cmd(["sudo", "-n", PMSET, "-c", "disablesleep", "1"])
+            if out.returncode != 0:
+                log("  ⚠ could not set SleepDisabled (sudo -n failed — see photos-sync power auto)")
+
+        dest = export_dir(cfg)
+        log(f"Exporting to {dest} ...")
+        dest.mkdir(parents=True, exist_ok=True)
+
+        # best-effort Finder alias for --retry-nas-alias
+        nas_alias = cfg.get("nas_alias")
+        alias_path = expand(nas_alias) if nas_alias else None
+        if alias_path and not alias_path.exists():
+            log(f"  creating Finder alias at {alias_path} (best-effort)...")
+            alias_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_dir = pathlib.Path(
+                subprocess.run(
+                    ["mktemp", "-d", str(alias_path.parent / ".alias-XXXX")],
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+            )
+            script = (
+                f'tell application "Finder" to make alias file to '
+                f'(POSIX file "{dest}") at (POSIX file "{tmp_dir}/")'
+            )
+            out = run_cmd(["osascript", "-e", script])
+            if out.returncode == 0:
+                created = next(
+                    (p for p in tmp_dir.iterdir() if p.name != ".DS_Store"), None
+                )
+                if created:
+                    created.rename(alias_path)
+                    log(f"  ✓ Finder alias created at {alias_path}")
+                else:
+                    log("  ⚠ alias creation produced no file; using plain --retry")
+            else:
+                log("  ⚠ could not create Finder alias automatically.")
+                log(f"    Manually: Finder → right-click '{dest}' → Make Alias, move it to '{alias_path}'")
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        osx_args = [
+            "export",
+            str(dest),
+            "--library",
+            str(lib),
+            "--update",
+            "--overwrite",
+            "--alt-copy",
+            "--sidecar",
+            "xmp",
+            "--download-missing",
+            "--exportdb",
+            str(export_db_path(cfg)),
+            "--export-by-date",
+            "--retry",
+            "3",
+            "--report",
+            str(ldir / f"export-report-{datetime.now():%Y-%m-%d}.csv"),
+        ]
+        if alias_path and alias_path.exists():
+            osx_args += ["--retry-nas-alias", str(alias_path), "--retry-wait", "15"]
+            log("  using --retry-nas-alias (auto-remount enabled)")
+        else:
+            log("  using plain --retry (no NAS alias)")
+
+        cmd = ["osxphotos"] + osx_args
+        if pathlib.Path(CAFFEINATE).exists():
+            cmd = [CAFFEINATE, "-i", "-m", "-s"] + cmd
+
+        proc = subprocess.run(cmd)
+        exit_code = proc.returncode
+        print("==========================================")
+        log(f"osxphotos exited with code: {exit_code}")
+        log(f"Finished: {datetime.now()}")
+        print("==========================================", flush=True)
+
+        # rotate logs
+        now = time.time()
+        for p in ldir.glob("sync-*.log"):
+            if now - p.stat().st_mtime > 30 * 86400:
+                p.unlink(missing_ok=True)
+        for p in ldir.glob("export-report-*.csv"):
+            if now - p.stat().st_mtime > 90 * 86400:
+                p.unlink(missing_ok=True)
+        return exit_code
+    finally:
+        if cfg.get("power") == "auto":
+            run_cmd(["sudo", "-n", PMSET, "-c", "disablesleep", "0"])
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# sync (kickstart)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def cmd_sync(args):
+    cfg = load_config()
+    if launchd_print() is None:
+        print(
+            f"LaunchAgent '{LABEL}' is not loaded. Run: photos-sync install",
+            file=sys.stderr,
+        )
+        return 1
+    holder = read_lock(cfg)
+    if holder:
+        pid, started = holder
+        print(
+            f"sync already running (pid {pid}, started {datetime.fromtimestamp(started):%H:%M:%S}) — not starting another"
+        )
+        return 0
+    out = run_cmd(["launchctl", "kickstart", f"gui/{os.getuid()}/{LABEL}"])
+    if out.returncode != 0:
+        print(f"kickstart failed: {out.stderr.strip()}", file=sys.stderr)
+        return 1
+    print("sync kicked off. Watch: photos-sync logs")
+    return 0
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# install / uninstall
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def ask(prompt, default=None, secret=False):
+    suffix = f" [{default}]" if default else ""
+    while True:
+        try:
+            if secret:
+                import getpass
+
+                value = getpass.getpass(f"  ▸ {prompt}{suffix}: ")
+            else:
+                value = input(f"  ▸ {prompt}{suffix}: ")
+        except EOFError:
+            value = ""
+        value = value.strip().strip("'\"")
+        if value:
+            return value
+        if default:
+            return default
+        print("    (required)")
+
+
+def render_plist(cfg):
+    ldir = log_dir(cfg)
+    ldir.mkdir(parents=True, exist_ok=True)
+    return {
+        "Label": LABEL,
+        "ProgramArguments": [
+            "/usr/bin/python3",
+            str(REPO_DIR / "photos-sync"),
+            "run",
+        ],
+        "StartInterval": int(cfg["sync_interval_seconds"]),
+        "RunAtLoad": True,
+        "EnvironmentVariables": {
+            "PATH": f"{HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "HOME": str(HOME),
+        },
+        "StandardOutPath": str(ldir / "launchd.log"),
+        "StandardErrorPath": str(ldir / "launchd.log"),
+    }
+
+
+def write_plist(cfg):
+    PLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = PLIST_PATH.with_suffix(".tmp")
+    with open(tmp, "wb") as fh:
+        plistlib.dump(render_plist(cfg), fh, fmt=plistlib.FMT_XML)
+    os.chmod(tmp, 0o644)
+    tmp.replace(PLIST_PATH)
+
+
+def load_agent():
+    uid = os.getuid()
+    run_cmd(["launchctl", "bootout", f"gui/{uid}/{LABEL}"])
+    out = run_cmd(["launchctl", "bootstrap", f"gui/{uid}", str(PLIST_PATH)])
+    if out.returncode != 0:
+        out = run_cmd(["launchctl", "load", "-w", str(PLIST_PATH)])
+    return launchd_print() is not None
+
+
+def legacy_creds():
+    """Read SMB_USER/SMB_PASS from the old setup's creds file, if present."""
+    f = LEGACY_CREDS_DIR / "smb.conf"
+    creds = {}
+    if not f.exists():
+        return creds
+    try:
+        for line in f.read_text().splitlines():
+            line = line.strip()
+            if line.startswith("SMB_USER="):
+                creds["user"] = line.split("=", 1)[1].strip("\"'")
+            elif line.startswith("SMB_PASS="):
+                creds["pass"] = line.split("=", 1)[1].strip("\"'")
+    except OSError:
+        pass
+    return creds
+
+
+def cmd_install(args):
+    cfg = load_config(required=False)
+    legacy = legacy_creds()
+    if legacy and not cfg.get("smb_user"):
+        cfg["smb_user"] = legacy.get("user", "")
+        cfg["smb_pass"] = legacy.get("pass", "")
+
+    print("photos-sync install — answer the prompts (defaults in brackets)\n")
+
+    cfg["server"] = ask("SMB server (hostname or IP)", cfg.get("server") or None)
+    cfg["share"] = ask("SMB share name", cfg.get("share") or None)
+    cfg["photos_library"] = ask(
+        "Photos library path", cfg.get("photos_library") or str(DEFAULT_CONFIG["photos_library"])
+    )
+    cfg["mount_point"] = ask(
+        "Local mount point (must be under your home dir)", cfg.get("mount_point") or DEFAULT_CONFIG["mount_point"]
+    )
+    cfg["sub_dir"] = ask("Export subfolder", cfg.get("sub_dir") or DEFAULT_CONFIG["sub_dir"])
+    cfg["nas_alias"] = ask(
+        "Finder alias for auto-remount (blank to skip)",
+        cfg.get("nas_alias") or "",
+    )
+    cfg["smb_user"] = ask("SMB username", cfg.get("smb_user") or None)
+    cfg["smb_pass"] = ask("SMB password", cfg.get("smb_pass") or None, secret=True)
+    interval_hours = ask(
+        "Sync interval in hours", str(cfg.get("sync_interval_seconds", 18000) // 3600)
+    )
+    try:
+        cfg["sync_interval_seconds"] = int(float(interval_hours) * 3600)
+    except ValueError:
+        cfg["sync_interval_seconds"] = DEFAULT_CONFIG["sync_interval_seconds"]
+
+    save_config(cfg)
+    print(f"\n  config written to {CONFIG_FILE} (mode 600)")
+
+    # mount point (under $HOME — no sudo needed)
+    mp = mount_point(cfg)
+    if not mp.exists():
+        mp.mkdir(parents=True)
+        print(f"  mount point created at {mp}")
+    else:
+        print(f"  mount point already exists at {mp}")
+
+    # state/log dirs
+    state_dir(cfg).mkdir(parents=True, exist_ok=True)
+    log_dir(cfg).mkdir(parents=True, exist_ok=True)
+
+    # plist
+    write_plist(cfg)
+    print(f"  LaunchAgent plist written to {PLIST_PATH}")
+
+    # clean up legacy install artifacts
+    removed = []
+    for name in LEGACY_BIN_NAMES:
+        p = LEGACY_BIN_DIR / name
+        if p.is_symlink() or p.exists():
+            p.unlink()
+            removed.append(str(p))
+    if removed:
+        print("  removed legacy helpers: " + ", ".join(removed))
+    if LEGACY_CREDS_DIR.exists():
+        print(
+            f"  note: legacy creds dir {LEGACY_CREDS_DIR} still exists (no longer used — safe to delete)"
+        )
+
+    if load_agent():
+        print("  LaunchAgent loaded")
+    else:
+        print(
+            f"  ⚠ LaunchAgent did not load. Try: launchctl bootstrap gui/{os.getuid()} {PLIST_PATH}",
+            file=sys.stderr,
+        )
+        return 1
+
+    print("\n  Starting first sync now...")
+    run_cmd(["launchctl", "kickstart", f"gui/{os.getuid()}/{LABEL}"])
+    print("\nDone. Check progress with: photos-sync status")
+    print("Reminder: grant Full Disk Access to the osxphotos Python binary:")
+    py = osxphotos_python()
+    print(f"  {py or '(run: head -1 $(which osxphotos))'}")
+    return 0
+
+
+def cmd_uninstall(args):
+    uid = os.getuid()
+    run_cmd(["launchctl", "bootout", f"gui/{uid}/{LABEL}"])
+    if PLIST_PATH.exists():
+        PLIST_PATH.unlink()
+        print(f"removed {PLIST_PATH}")
+    for name in LEGACY_BIN_NAMES:
+        p = LEGACY_BIN_DIR / name
+        if p.is_symlink() or p.exists():
+            p.unlink()
+            print(f"removed {p}")
+    print(f"kept config ({CONFIG_FILE}) and state/logs — delete them manually if you want a clean slate")
+    return 0
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# power
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def pmset_get():
+    out = run_cmd([PMSET, "-g"])
+    return out.stdout
+
+
+def sleep_disabled():
+    return bool(re.search(r"SleepDisabled\s+1", pmset_get()))
+
+
+def acwake_on():
+    return bool(re.search(r"acwake\s+1", pmset_get()))
+
+
+def battery_info():
+    out = run_cmd([PMSET, "-g", "batt"])
+    text = out.stdout
+    pct = re.search(r"(\d+)%", text)
+    source = "AC" if "AC Power" in text else "Battery"
+    charging = "charging" in text and "discharging" not in text
+    return source, int(pct.group(1)) if pct else None, charging
+
+
+def lid_closed():
+    out = run_cmd(["ioreg", "-r", "-k", "AppleClamshellState", "-d", "1"])
+    return "AppleClamshellState\" = Yes" in out.stdout
+
+
+def displays():
+    out = run_cmd(["system_profiler", "SPDisplaysDataType"])
+    lines = [
+        line.strip()
+        for line in out.stdout.splitlines()
+        if re.search(r"Display Type|Resolution|Online|Connection Type", line)
+    ]
+    conns = [
+        line.split(":", 1)[1].strip().lower()
+        for line in lines
+        if line.lower().startswith("connection type")
+    ]
+    external = any(c and c != "internal" for c in conns)
+    return lines, external
+
+
+def cmd_power(args):
+    cfg = load_config(required=False)
+    action = args.action or "status"
+
+    if action == "status":
+        src, pct, charging = battery_info()
+        sd = sleep_disabled()
+        aw = acwake_on()
+        lid = lid_closed()
+        disp_lines, ext = displays()
+        print("photos-sync power")
+        print(f"  power source   {src}" + (f" ({pct}%{' charging' if charging else ''})" if pct is not None else ""))
+        print(f"  lid            {'closed' if lid else 'open'}")
+        print(f"  external disp  {'yes' if ext else 'no'}")
+        print(f"  SleepDisabled  {'ON — stays awake with lid closed' if sd else 'off — sleeps when lid closes'}")
+        acwake_text = "on" if aw else "off (won't wake when power returns)"
+        print(f"  acwake         {acwake_text}")
+        print(f"  power mode     {cfg.get('power', 'off')} (auto = toggle SleepDisabled during sync runs)")
+        if args.json:
+            print(json.dumps({"source": src, "battery_pct": pct, "charging": charging, "sleep_disabled": sd, "acwake": aw, "lid_closed": lid, "external_display": ext, "mode": cfg.get("power", "off")}, indent=2))
+        return 0
+
+    if action == "on":
+        src, pct, charging = battery_info()
+        if src == "Battery" and pct is not None and pct < 25 and not args.force:
+            print(
+                f"refusing: on battery at {pct}% — plug in first, or pass --force",
+                file=sys.stderr,
+            )
+            return 1
+        print(
+            "  ⚠ with the lid closed and no display this Mac cannot cool well.\n"
+            "    Keep it on a hard surface, not in a bag, and keep it plugged in."
+        )
+        out = run_cmd(["sudo", PMSET, "-c", "disablesleep", "1"])
+        if out.returncode != 0:
+            print(f"failed: {out.stderr.strip()}", file=sys.stderr)
+            return 1
+        out = run_cmd(["sudo", PMSET, "-a", "acwake", "1"])
+        if out.returncode != 0:
+            print(f"warning: could not set acwake: {out.stderr.strip()}", file=sys.stderr)
+        print("  SleepDisabled ON (AC only) and acwake ON")
+        print("  revert with: photos-sync power off")
+        return 0
+
+    if action == "off":
+        out = run_cmd(["sudo", PMSET, "-c", "disablesleep", "0"])
+        if out.returncode != 0:
+            print(f"failed: {out.stderr.strip()}", file=sys.stderr)
+            return 1
+        print("  SleepDisabled off — normal sleep behavior restored")
+        return 0
+
+    if action == "auto":
+        cfg["power"] = "auto"
+        save_config(cfg)
+        print("  power mode = auto (SleepDisabled toggled during each sync run)")
+        print("  this needs a sudoers rule for unattended pmset. Install it with:")
+        print(f"    sudo tee {SUDOERS_FILE} >/dev/null <<'EOF'")
+        print(f"{os.environ.get('USER', HOME.name)} ALL=(root) NOPASSWD: {PMSET} -c disablesleep 1, {PMSET} -c disablesleep 0")
+        print("EOF")
+        return 0
+
+    print(f"unknown power action: {action}", file=sys.stderr)
+    return 1
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# config
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def cmd_config(args):
+    cfg = load_config()
+    shown = dict(cfg)
+    shown["smb_pass"] = mask_secret(shown.get("smb_pass", ""))
+    print(f"# {CONFIG_FILE}")
+    print(json.dumps(shown, indent=2))
+    return 0
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# main
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="photos-sync",
+        description="Manage the osxphotos → SMB photo backup on this Mac.",
+    )
+    sub = p.add_subparsers(dest="command")
+
+    sp = sub.add_parser("status", help="what it's doing, progress, errors")
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("--watch", action="store_true", help="refresh until interrupted")
+    sp.add_argument("--interval", type=float, default=5.0)
+    sp.set_defaults(func=cmd_status)
+
+    sp = sub.add_parser("doctor", help="diagnostics, with fixes")
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("--fix", action="store_true", help="apply safe automatic fixes")
+    sp.set_defaults(func=cmd_doctor)
+
+    sp = sub.add_parser("logs", help="tail sync logs / inspect reports")
+    sp.add_argument("-f", "--follow", action="store_true", help="follow live")
+    sp.add_argument("-n", "--lines", type=int, default=50)
+    sp.add_argument("-l", "--launchd", action="store_true", help="launchd log instead of sync log")
+    sp.add_argument("--report", nargs="?", const="", default=None, metavar="DATE", help="show an export report CSV")
+    sp.add_argument("--errors", action="store_true", help="show only problem rows from the latest report")
+    sp.set_defaults(func=cmd_logs)
+
+    sp = sub.add_parser("sync", help="kick off a sync now (via launchd)")
+    sp.set_defaults(func=cmd_sync)
+
+    sp = sub.add_parser("run", help="worker: run the sync in the foreground (launchd invokes this)")
+    sp.set_defaults(func=cmd_run)
+
+    sp = sub.add_parser("install", help="interactive setup: config, mount point, LaunchAgent")
+    sp.set_defaults(func=cmd_install)
+
+    sp = sub.add_parser("uninstall", help="remove the LaunchAgent (keeps config/state)")
+    sp.set_defaults(func=cmd_uninstall)
+
+    sp = sub.add_parser("power", help="lid-closed / no-display sleep settings")
+    sp.add_argument("action", nargs="?", choices=["status", "on", "off", "auto"], default="status")
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("--force", action="store_true", help="allow power on while on low battery")
+    sp.set_defaults(func=cmd_power)
+
+    sp = sub.add_parser("config", help="show the effective configuration")
+    sp.set_defaults(func=cmd_config)
+
+    return p
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "func", None):
+        # default to status
+        args = parser.parse_args(["status"] + list(argv or []))
+    return args.func(args) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

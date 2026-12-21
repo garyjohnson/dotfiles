@@ -1,0 +1,110 @@
+# photos-sync
+
+Backs up an Apple Photos library to an SMB share with
+[osxphotos](https://github.com/RhetTbull/osxphotos). One Python file
+(`photos-sync`, stdlib only, `/usr/bin/python3`), run from this repo — no
+`~/.local/bin` install, no pip install.
+
+The export itself is incremental and idempotent (`--update --overwrite
+--alt-copy` + a local export database). Runs are singleton: a kernel `flock`
+on `~/osxphotos_state/sync.lock` means a manual run and a scheduled run can
+never overlap.
+
+## Usage
+
+```bash
+./photos-sync install        # interactive setup: config, mount point, LaunchAgent
+./photos-sync status         # what's it doing, exported/total/remaining, errors
+./photos-sync status --watch # live refresh (every 5s)
+./photos-sync doctor         # full diagnostics, prints the fix for anything broken
+./photos-sync doctor --fix   # apply the safe automatic fixes (mount point, bootstrap)
+./photos-sync logs           # tail the newest sync log (use -f to follow)
+./photos-sync logs -n 200    # last 200 lines, no follow
+./photos-sync logs -l        # the launchd log instead
+./photos-sync logs --report  # summary of the latest export report CSV
+./photos-sync logs --errors  # only the problem rows from that report
+./photos-sync sync           # kick off a sync now (via launchd, no overlap)
+./photos-sync run            # foreground worker (launchd invokes this)
+./photos-sync power status   # power source, lid, SleepDisabled, acwake
+./photos-sync power on       # stay awake with lid closed + no display (AC only)
+./photos-sync power off      # revert
+./photos-sync power auto     # toggle SleepDisabled only during sync runs
+./photos-sync config         # show effective config (password masked)
+./photos-sync uninstall      # remove the LaunchAgent (keeps config/state)
+```
+
+An optional alias in `.zshrc` lets you type `photos-sync` from anywhere:
+
+```bash
+alias photos-sync=~/repositories/dotfiles/photos-sync
+```
+
+## Config
+
+`~/.config/photos-sync/config.json` (0600 — holds the SMB password). Written
+by `install`; re-run `install` to change anything (it recalls previous answers
+as defaults).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `server` / `share` | — | SMB host + share name |
+| `mount_point` | `~/mnt/photos-backup` | where the share is mounted (under `$HOME`, so the CLI can `mkdir -p` it itself — no sudo, and it survives reboots) |
+| `sub_dir` | `osxphotos` | export folder inside the share |
+| `photos_library` | `~/Photos/Photos Library.photoslibrary` | the Photos library |
+| `state_dir` | `~/osxphotos_state` | local state (export DB, lock, NAS alias) |
+| `log_dir` | `~/osxphotos_logs` | per-run logs + export report CSVs |
+| `nas_alias` | `~/osxphotos_state/smb-alias` | Finder alias used by `--retry-nas-alias` for auto-remount (blank to skip) |
+| `smb_user` / `smb_pass` | — | SMB credentials |
+| `sync_interval_seconds` | `18000` (5h) | launchd `StartInterval` |
+| `power` | `off` | `off` / `on` / `auto` (auto = toggle `SleepDisabled` during runs; needs the sudoers rule printed by `photos-sync power auto`) |
+
+## What a sync run does
+
+1. Takes the lock; exits 0 ("another sync running") if one is already going.
+2. Checks the Photos library and `Photos.sqlite` exist.
+3. Mounts the SMB share if needed — waits for `server:445` (up to
+   `SMB_WAIT_SECONDS`, default 120), retries `mount_smbfs` 3× — and leaves it
+   mounted afterwards.
+4. Runs `osxphotos export` under `caffeinate -i -m -s` with:
+   - `--update --overwrite` — only new/changed assets (incremental)
+   - `--alt-copy` — `shutil` copies instead of NSFileManager, the documented
+     SMB/NAS fix (no EEXIST failures on overwrite)
+   - `--export-by-date` — `DEST/YYYY/MM/DD/`
+   - `--sidecar xmp` — metadata sidecars
+   - `--download-missing` — pulls iCloud-only originals first
+   - `--exportdb ~/osxphotos_state/osxphotos_export.db` — local state DB
+     (kept off the share on purpose; sqlite over SMB is a corruption risk).
+     osxphotos warns that the DB is outside the export destination — harmless,
+     expected.
+   - `--retry 3`, and `--retry-nas-alias` + `--retry-wait 15` when the Finder
+     alias exists (auto-remount on disconnect)
+   - `--report ~/osxphotos_logs/export-report-YYYY-MM-DD.csv`
+5. Rotates logs (30 days sync logs, 90 days reports).
+
+## Full Disk Access (required)
+
+osxphotos must read the Photos library database, which is TCC-protected.
+When run by launchd, grant **Full Disk Access** to the Python binary
+osxphotos runs under:
+
+```bash
+head -1 "$(which osxphotos)"
+```
+
+Add that binary under **System Settings → Privacy & Security → Full Disk
+Access**. `photos-sync doctor` checks this and tells you the exact path.
+
+## Staying awake with the lid closed
+
+`photos-sync power on` sets `pmset -c disablesleep 1` (AC power only) and
+`pmset -a acwake 1` (wake when power returns). It's sticky across reboots, so
+`power off` to revert. Closed-lid/no-display machines can't cool well — keep
+it on a hard surface, not in a bag. `doctor` warns if `SleepDisabled` is on
+while power mode is `off`, if `acwake` is off, or if auto-login isn't set
+(a reboot won't run the LaunchAgent until someone logs in).
+
+## Resuming from a prior icloudpd backup?
+
+No clean resume — start fresh in a new directory. osxphotos and icloudpd use
+different filenames and different export-state tracking, so pointing osxphotos
+at an existing icloudpd directory causes duplicates rather than a resume.

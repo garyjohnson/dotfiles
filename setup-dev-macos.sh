@@ -196,7 +196,7 @@ symlink "$DOTFILES_DIR/.local/bin/until-fail" "$HOME/.local/bin/until-fail"
 symlink "$DOTFILES_DIR/.local/bin/until-success" "$HOME/.local/bin/until-success"
 symlink "$DOTFILES_DIR/.local/bin/iterm-open" "$HOME/.local/bin/iterm-open"
 symlink "$DOTFILES_DIR/.local/bin/sync-deepinfra-langfuse.sh" "$HOME/.local/bin/sync-deepinfra-langfuse.sh"
-# photos-logs.sh and photos-sync-now.sh are installed by setup-osxphotos-smb.sh
+# photos-sync (osxphotos → SMB backup) is standalone: ~/repositories/dotfiles/photos-sync install
 # Tool symlinks (typo-correctors and editor aliases)
 ln -sf "$HOME/homebrew/bin/git" "$HOME/.local/bin/gti"
 ln -sf "$HOME/homebrew/bin/nvim" "$HOME/.local/bin/vi"
