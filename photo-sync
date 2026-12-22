@@ -1072,20 +1072,40 @@ def cmd_run(args):
         ]
 
         cmd = ["osxphotos"] + osx_args
+
+        # Hold a caffeinate assertion for the lifetime of this process (rather
+        # than wrapping osxphotos), so the export subprocess can be terminated
+        # directly if the share disappears mid-run.
+        caff = None
         if pathlib.Path(CAFFEINATE).exists():
-            cmd = [CAFFEINATE, "-i", "-m", "-s"] + cmd
+            try:
+                caff = subprocess.Popen(
+                    [CAFFEINATE, "-i", "-m", "-s", "-w", str(os.getpid())],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                caff = None
 
-        proc = subprocess.run(cmd)
-        exit_code = proc.returncode
+        def export_once():
+            """Run osxphotos, watching for the share to vanish mid-run."""
+            proc = subprocess.Popen(cmd)
+            while True:
+                try:
+                    return proc.wait(timeout=10), True
+                except subprocess.TimeoutExpired:
+                    if not is_mounted(mp):
+                        log("  ⚠ share disappeared mid-export — stopping osxphotos")
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=30)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait()
+                        return proc.returncode, False
 
-        # If the share disappeared during the export, osxphotos still exits 0:
-        # per-file SMB errors are retried (--retry 3), logged, and counted in the
-        # report CSV, but they don't change the exit code. Worse, once the share
-        # is gone the mount point resolves to an empty local directory, so any
-        # later writes land on the internal disk. Detect it here, drop the local
-        # junk, re-mount and retry the export once (--update + exportdb resume).
-        if not is_mounted(mp):
-            log("  ⚠ share disappeared during export")
+        def drop_local_junk():
+            """Delete files written into the mount-point dir after an unmount."""
             if dest.is_dir():
                 junk = [p for p in dest.rglob("*") if p.is_file()]
                 size_mb = sum(p.stat().st_size for p in junk) / 1e6
@@ -1094,9 +1114,26 @@ def cmd_run(args):
                     f"mount-point dir — removing"
                 )
                 shutil.rmtree(dest, ignore_errors=True)
-            ensure_mounted(cfg, log, abort)
-            log("  retrying export...")
-            exit_code = subprocess.run(cmd).returncode
+
+        try:
+            exit_code, ok = export_once()
+            if not ok or not is_mounted(mp):
+                # osxphotos exits 0 even with per-file SMB errors, and once the
+                # share is gone the mount point resolves to an empty local dir
+                # (writes would land on the internal disk). Drop any junk,
+                # re-mount, and retry once — --update + exportdb resume.
+                log("  ⚠ share disappeared during export")
+                drop_local_junk()
+                ensure_mounted(cfg, log, abort)
+                log("  retrying export...")
+                exit_code, ok = export_once()
+                if not ok:
+                    log("  ⚠ share disappeared again — giving up for this run")
+                    drop_local_junk()
+                    exit_code = 1
+        finally:
+            if caff:
+                caff.terminate()
 
         print("==========================================")
         log(f"osxphotos exited with code: {exit_code}")
