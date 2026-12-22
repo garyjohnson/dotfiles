@@ -1078,16 +1078,23 @@ def cmd_run(args):
         proc = subprocess.run(cmd)
         exit_code = proc.returncode
 
-        # If the share dropped mid-export, re-mount and retry the export once.
-        # Everything is incremental (--update + exportdb), so the retry resumes
-        # where it left off. Deterministic replacement for the old Finder-alias
-        # auto-remount (no Finder/TCC dependency).
-        if exit_code != 0 and not is_mounted(mp):
-            log("  ⚠ share disappeared during export — re-mounting and retrying once...")
-            try:
-                ensure_mounted(cfg, log, abort)
-            except SystemExit:
-                raise
+        # If the share disappeared during the export, osxphotos still exits 0:
+        # per-file SMB errors are retried (--retry 3), logged, and counted in the
+        # report CSV, but they don't change the exit code. Worse, once the share
+        # is gone the mount point resolves to an empty local directory, so any
+        # later writes land on the internal disk. Detect it here, drop the local
+        # junk, re-mount and retry the export once (--update + exportdb resume).
+        if not is_mounted(mp):
+            log("  ⚠ share disappeared during export")
+            if dest.is_dir():
+                junk = [p for p in dest.rglob("*") if p.is_file()]
+                size_mb = sum(p.stat().st_size for p in junk) / 1e6
+                log(
+                    f"  ⚠ {len(junk)} files ({size_mb:.1f} MB) were written to the local "
+                    f"mount-point dir — removing"
+                )
+                shutil.rmtree(dest, ignore_errors=True)
+            ensure_mounted(cfg, log, abort)
             log("  retrying export...")
             exit_code = subprocess.run(cmd).returncode
 
