@@ -25,6 +25,7 @@ never overlap.
 ./photo-sync logs --report  # summary of the latest export report CSV
 ./photo-sync logs --errors  # only the problem rows from that report
 ./photo-sync sync           # kick off a sync now (via launchd, no overlap)
+./photo-sync stop           # stop a running sync (SIGTERM → osxphotos child too)
 ./photo-sync run            # foreground worker (launchd invokes this)
 ./photo-sync power status   # power source, lid, SleepDisabled, acwake
 ./photo-sync power on       # stay awake with lid closed + no display (AC only)

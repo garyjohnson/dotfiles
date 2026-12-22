@@ -1183,6 +1183,43 @@ def cmd_run(args):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def cmd_stop(args):
+    cfg = load_config()
+    holder = read_lock(cfg)
+    if not holder:
+        print("no sync is running")
+        return 0
+    pid, started = holder
+    print(
+        f"stopping sync (pid {pid}, started {datetime.fromtimestamp(started):%H:%M:%S})..."
+    )
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        print("process already gone")
+        return 0
+    except PermissionError as exc:
+        print(f"could not signal pid {pid}: {exc}", file=sys.stderr)
+        return 1
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        if read_lock(cfg) is None:
+            print("stopped")
+            return 0
+        time.sleep(0.5)
+    print("still running after 30s — sending SIGKILL", file=sys.stderr)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    time.sleep(1)
+    if read_lock(cfg) is None:
+        print("stopped (killed)")
+        return 0
+    print("could not stop the sync", file=sys.stderr)
+    return 1
+
+
 def cmd_sync(args):
     cfg = load_config()
     if launchd_print() is None:
@@ -1588,6 +1625,9 @@ def build_parser():
 
     sp = sub.add_parser("sync", help="kick off a sync now (via launchd)")
     sp.set_defaults(func=cmd_sync)
+
+    sp = sub.add_parser("stop", help="stop a running sync")
+    sp.set_defaults(func=cmd_stop)
 
     sp = sub.add_parser("run", help="worker: run the sync in the foreground (launchd invokes this)")
     sp.set_defaults(func=cmd_run)
