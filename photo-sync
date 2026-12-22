@@ -289,8 +289,17 @@ def exported_count(cfg):
     try:
         conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
         try:
-            row = conn.execute("select count(distinct uuid) from files").fetchone()
-            return row[0] if row else 0
+            # exportdb v11 (osxphotos 0.78+) uses export_data; older uses files
+            for table in ("export_data", "files"):
+                try:
+                    row = conn.execute(
+                        f"select count(distinct uuid) from {table}"
+                    ).fetchone()
+                    if row:
+                        return row[0]
+                except sqlite3.Error:
+                    continue
+            return None
         finally:
             conn.close()
     except sqlite3.Error:
