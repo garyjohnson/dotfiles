@@ -69,7 +69,9 @@ as defaults).
      SMB/NAS fix (no EEXIST failures on overwrite)
    - `--export-by-date` — `DEST/YYYY/MM/DD/`
    - `--sidecar xmp` — metadata sidecars
-   - `--download-missing` — pulls iCloud-only originals first
+   - no `--download-missing` — iCloud-only assets are skipped and reported as
+     `missing` in the report CSV instead of pulling originals from Photos.app
+     via AppleScript (that path loops and restarts Photos on failure)
    - `--exportdb ~/osxphotos_state/osxphotos_export.db` — local state DB
      (kept off the share on purpose; sqlite over SMB is a corruption risk).
      osxphotos warns that the DB is outside the export destination — harmless,

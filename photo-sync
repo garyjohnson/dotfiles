@@ -1062,7 +1062,6 @@ def cmd_run(args):
             "--alt-copy",
             "--sidecar",
             "xmp",
-            "--download-missing",
             "--exportdb",
             str(export_db_path(cfg)),
             "--export-by-date",
