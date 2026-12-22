@@ -29,6 +29,7 @@ import pathlib
 import plistlib
 import re
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -1087,9 +1088,32 @@ def cmd_run(args):
             except OSError:
                 caff = None
 
+        child = {"proc": None}
+
+        def _terminate(signum, frame):
+            """On SIGTERM/SIGINT/SIGHUP, take the osxphotos child down too."""
+            p = child["proc"]
+            if p is not None and p.poll() is None:
+                try:
+                    p.terminate()
+                    p.wait(timeout=15)
+                except Exception:  # noqa: BLE001
+                    try:
+                        p.kill()
+                    except Exception:  # noqa: BLE001
+                        pass
+            sys.exit(128 + signum)
+
+        for _sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            try:
+                signal.signal(_sig, _terminate)
+            except (ValueError, OSError):
+                pass
+
         def export_once():
             """Run osxphotos, watching for the share to vanish mid-run."""
             proc = subprocess.Popen(cmd)
+            child["proc"] = proc
             while True:
                 try:
                     return proc.wait(timeout=10), True
