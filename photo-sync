@@ -471,7 +471,11 @@ def status_problems(st):
         problems.append("LaunchAgent plist not installed")
     if not st["launchd_loaded"]:
         problems.append("LaunchAgent not loaded")
-    elif st["launchd"].get("last exit code", "0") not in ("0", "never"):
+    elif st["launchd"].get("last exit code", "0") not in (
+        "0",
+        "never",
+        "never exited",
+    ):
         problems.append(f"last launchd exit code {st['launchd'].get('last exit code')}")
     if st["last_log"] and st["last_log"]["exit"] not in (0, None):
         problems.append(f"last sync failed (exit {st['last_log']['exit']})")
