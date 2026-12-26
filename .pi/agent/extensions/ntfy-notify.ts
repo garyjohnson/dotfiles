@@ -3,6 +3,7 @@
  *
  * Sends push notifications via ntfy.sh when Pi needs your attention:
  * - When the agent finishes a response and is waiting for input (agent_end)
+ * - When an extension dialog blocks waiting for you (ui_prompt_start)
  * - When subagent control events indicate needs_attention
  * - Optionally on errors
  *
@@ -12,8 +13,8 @@
  *   NTFY_ACCESS_TOKEN - access token for authentication (required)
  *   NTFY_PRIORITY     - default priority 1-5 (default: "default")
  *   NTFY_NOTIFY       - which events to notify on, comma-separated
- *                        (default: "agent_end,needs_attention,error")
- *                        Options: agent_end, needs_attention, error
+ *                        (default: "agent_end,needs_attention,error,ui_prompt")
+ *                        Options: agent_end, needs_attention, error, ui_prompt
  *
  * Based on the Claude Code ntfy-notify.sh hook pattern.
  */
@@ -30,7 +31,7 @@ function loadConfig() {
 	const topic = process.env.NTFY_TOPIC || `pi-${username}`;
 	const token = process.env.NTFY_ACCESS_TOKEN || "";
 	const priority = process.env.NTFY_PRIORITY || "default";
-	const notifyEnv = process.env.NTFY_NOTIFY || "agent_end,needs_attention,error";
+	const notifyEnv = process.env.NTFY_NOTIFY || "agent_end,needs_attention,error,ui_prompt";
 	const notifyOn = new Set(notifyEnv.split(",").map((s) => s.trim()));
 
 	return { server, topic, token, priority, notifyOn };
@@ -190,6 +191,27 @@ export default function ntfyNotify(pi: ExtensionAPI) {
 				{
 					priority: hasError ? "high" : "low",
 					tags: hasError ? ["warning"] : ["white_check_mark"],
+				},
+			);
+		});
+	}
+
+	// --- ui_prompt_start: Notify when an extension dialog blocks waiting for you ---
+	// Fires around ctx.ui.select/confirm/input/editor/custom, so tool-guard
+	// confirmations and other blocking prompts notify instead of sitting silent
+	// (they happen mid-turn, where agent_end never fires).
+	if (config.notifyOn.has("ui_prompt")) {
+		pi.on("ui_prompt_start", async (event, _ctx) => {
+			const title = typeof event.title === "string" ? event.title.trim() : "";
+			const firstLine = title ? title.split(/\r?\n/, 1)[0] : "";
+			const label = firstLine || `Waiting for input (${event.kind})`;
+
+			await notify(
+				"Pi - Waiting for you",
+				truncate(label, 200),
+				{
+					priority: "high",
+					tags: ["raised_hand"],
 				},
 			);
 		});
