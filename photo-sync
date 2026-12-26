@@ -13,6 +13,7 @@ Subcommands:
   install     interactive setup: config, mount point, LaunchAgent
   uninstall   remove the LaunchAgent (keeps config/state)
   power       lid-closed / no-display sleep settings (pmset)
+  heartbeat   send a test heartbeat to the Uptime Kuma push monitor
   config      show the effective configuration
 
 Stdlib only, Python 3.9+. Config lives in ~/.config/photo-sync/config.json
@@ -35,6 +36,8 @@ import sqlite3
 import subprocess
 import sys
 import time
+import urllib.parse
+import urllib.request
 from datetime import datetime
 
 LABEL = "com.garyjohnson.osxphotos-backup"
@@ -64,6 +67,7 @@ DEFAULT_CONFIG = {
     "smb_pass": "",
     "sync_interval_seconds": 5 * 60 * 60,
     "power": "off",  # off | on | auto
+    "kuma_push_url": "",  # optional Uptime Kuma push monitor URL (holds a token)
 }
 
 
@@ -217,6 +221,53 @@ def mask_secret(value):
 
 def truthy(value):
     return str(value).strip().lower() in ("1", "true", "yes")
+
+
+def mask_push_url(url):
+    """Render a Kuma push URL with its token hidden."""
+    if not url:
+        return "(unset)"
+    parts = urllib.parse.urlsplit(url)
+    token = parts.path.rstrip("/").rsplit("/", 1)[-1]
+    if not token:
+        return url
+    masked = parts.path[: -len(token)] + "<token>"
+    return urllib.parse.urlunsplit(parts._replace(path=masked))
+
+
+def kuma_push(cfg, status="up", msg="", ping=None):
+    """Send a heartbeat to an Uptime Kuma push monitor. Never raises.
+
+    Returns (ok, detail); ok is None when no push URL is configured. The push
+    token is a credential, so the URL is never echoed back in detail.
+    """
+    raw = (cfg.get("kuma_push_url") or "").strip()
+    if not raw:
+        return None, "not configured"
+    parts = urllib.parse.urlsplit(raw)
+    token = parts.path.rstrip("/").rsplit("/", 1)[-1]
+    if parts.scheme not in ("http", "https") or "/api/push/" not in parts.path or not token:
+        return False, "kuma_push_url is not an Uptime Kuma push URL (…/api/push/<token>)"
+
+    def scrub(text):
+        return text.replace(token, "<token>") if token else text
+
+    params = [("status", status), ("msg", msg)]
+    if ping is not None:
+        params.append(("ping", f"{ping:g}"))
+    query = [
+        (k, v)
+        for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+        if k not in ("status", "msg", "ping")
+    ]
+    url = urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query + params)))
+    req = urllib.request.Request(url, headers={"User-Agent": "photo-sync"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            body = resp.read(200).decode("utf-8", "replace").strip()
+            return resp.status == 200, scrub(f"http {resp.status} {body}".strip())
+    except Exception as exc:  # noqa: BLE001
+        return False, scrub(f"{type(exc).__name__}: {exc}")
 
 
 def latest_report(cfg):
@@ -776,6 +827,24 @@ def collect_doctor(cfg):
             warn=not link_ok,
         )
     )
+    push_url = (cfg.get("kuma_push_url") or "").strip()
+    if not push_url:
+        push_ok, push_detail = True, "not configured (optional)"
+    else:
+        parts = urllib.parse.urlsplit(push_url)
+        token = parts.path.rstrip("/").rsplit("/", 1)[-1]
+        push_ok = parts.scheme in ("http", "https") and "/api/push/" in parts.path and bool(token)
+        push_detail = (
+            mask_push_url(push_url) if push_ok else "not an Uptime Kuma push URL (…/api/push/<token>)"
+        )
+    checks.append(
+        Check(
+            "uptime kuma heartbeat",
+            push_ok,
+            push_detail,
+            "set kuma_push_url in config.json, then: photo-sync heartbeat",
+        )
+    )
     checks.append(
         Check(
             "LaunchAgent loaded",
@@ -1009,6 +1078,7 @@ def cmd_run(args):
             print("another sync is already running — skipping")
         return 0
 
+    t0 = time.time()
     log_file = ldir / f"sync-{datetime.now():%Y-%m-%d_%H%M%S}.log"
     log_fh = open(log_file, "a")
     os.dup2(log_fh.fileno(), 1)
@@ -1017,8 +1087,18 @@ def cmd_run(args):
     def log(msg):
         print(f"[{datetime.now():%H:%M:%S}] {msg}", flush=True)
 
+    def heartbeat(status, msg):
+        ok, detail = kuma_push(cfg, status, msg)
+        if ok is None:
+            return
+        if ok:
+            log(f"  heartbeat: {status} ({detail})")
+        else:
+            log(f"  ⚠ heartbeat push failed: {detail}")
+
     def abort(msg):
         log(f"ABORT: {msg}")
+        heartbeat("down", f"aborted: {msg}"[:180])
         sys.exit(1)
 
     print("==========================================")
@@ -1043,6 +1123,7 @@ def cmd_run(args):
         log("[2/3] SMB share...")
         mp = mount_point(cfg)
         ensure_mounted(cfg, log, abort)
+        heartbeat("up", "sync started")
 
         # pre-flight 3: osxphotos
         log("[3/3] osxphotos...")
@@ -1111,6 +1192,7 @@ def cmd_run(args):
                         p.kill()
                     except Exception:  # noqa: BLE001
                         pass
+            heartbeat("down", f"stopped by signal {signum}")
             sys.exit(128 + signum)
 
         for _sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
@@ -1172,6 +1254,11 @@ def cmd_run(args):
         log(f"osxphotos exited with code: {exit_code}")
         log(f"Finished: {datetime.now()}")
         print("==========================================", flush=True)
+
+        if exit_code == 0:
+            heartbeat("up", f"export ok ({fmt_elapsed(time.time() - t0)})")
+        else:
+            heartbeat("down", f"osxphotos exited {exit_code}")
 
         # rotate logs
         now = time.time()
@@ -1365,6 +1452,13 @@ def cmd_install(args):
         cfg["sync_interval_seconds"] = int(float(interval_hours) * 3600)
     except ValueError:
         cfg["sync_interval_seconds"] = DEFAULT_CONFIG["sync_interval_seconds"]
+    kuma_default = cfg.get("kuma_push_url") or ""
+    kuma_suffix = f" [{mask_push_url(kuma_default)}]" if kuma_default else " [blank = off]"
+    try:
+        entered = input(f"  ▸ Uptime Kuma push URL{kuma_suffix}: ").strip()
+    except EOFError:
+        entered = ""
+    cfg["kuma_push_url"] = entered or kuma_default
 
     save_config(cfg)
     print(f"\n  config written to {CONFIG_FILE} (mode 600)")
@@ -1564,10 +1658,28 @@ def cmd_power(args):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def cmd_heartbeat(args):
+    """Send a test heartbeat to the Uptime Kuma push monitor."""
+    cfg = load_config(required=False)
+    if not (cfg.get("kuma_push_url") or "").strip():
+        print(
+            f"no kuma_push_url in {CONFIG_FILE} — paste the Uptime Kuma push URL first",
+            file=sys.stderr,
+        )
+        return 1
+    ok, detail = kuma_push(cfg, args.status, args.msg, ping=args.ping)
+    if ok:
+        print(f"heartbeat sent: status={args.status} ({detail})")
+        return 0
+    print(f"heartbeat failed: {detail}", file=sys.stderr)
+    return 1
+
+
 def cmd_config(args):
     cfg = load_config()
     shown = dict(cfg)
     shown["smb_pass"] = mask_secret(shown.get("smb_pass", ""))
+    shown["kuma_push_url"] = mask_push_url(shown.get("kuma_push_url", ""))
     print(f"# {CONFIG_FILE}")
     print(json.dumps(shown, indent=2))
     return 0
@@ -1652,6 +1764,12 @@ def build_parser():
     sp.add_argument("--json", action="store_true")
     sp.add_argument("--force", action="store_true", help="allow power on while on low battery")
     sp.set_defaults(func=cmd_power)
+
+    sp = sub.add_parser("heartbeat", help="send a test heartbeat to the Uptime Kuma push monitor")
+    sp.add_argument("--status", choices=["up", "down"], default="up")
+    sp.add_argument("--msg", default="manual test")
+    sp.add_argument("--ping", type=float, default=None)
+    sp.set_defaults(func=cmd_heartbeat)
 
     sp = sub.add_parser("config", help="show the effective configuration")
     sp.set_defaults(func=cmd_config)

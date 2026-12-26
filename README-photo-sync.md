@@ -31,6 +31,7 @@ never overlap.
 ./photo-sync power on       # stay awake with lid closed + no display (AC only)
 ./photo-sync power off      # revert
 ./photo-sync power auto     # toggle SleepDisabled only during sync runs
+./photo-sync heartbeat      # send a test heartbeat to the Uptime Kuma push monitor
 ./photo-sync config         # show effective config (password masked)
 ./photo-sync fda            # open Full Disk Access pane + copy the python path
 ./photo-sync uninstall      # remove the LaunchAgent (keeps config/state)
@@ -56,6 +57,26 @@ as defaults).
 | `smb_user` / `smb_pass` | — | SMB credentials |
 | `sync_interval_seconds` | `18000` (5h) | launchd `StartInterval` |
 | `power` | `off` | `off` / `on` / `auto` (auto = toggle `SleepDisabled` during runs; needs the sudoers rule printed by `photo-sync power auto`) |
+| `kuma_push_url` | — | optional Uptime Kuma **push** monitor URL (`…/api/push/<token>`); holds a token, so `photo-sync config` masks it |
+
+## Uptime Kuma heartbeat
+
+Set `kuma_push_url` to a push monitor's URL and every run reports to it:
+
+- `status=up` once the share is mounted (proves the LaunchAgent actually
+  fired) and again at a clean exit, with the run duration as the message,
+- `status=down` on any abort (`NAS unreachable`, missing library, …), on
+  `osxphotos` exiting non-zero, and when a run is stopped by a signal.
+
+A push monitor alerts on *absence* of a heartbeat, so it catches the failure
+mode that matters here: the LaunchAgent not being loaded at all (the Mac can
+be up and answering pings while nothing has synced for days).
+
+Size the monitor's **Heartbeat Interval** a bit above `sync_interval_seconds`
+(6h for the default 5h). Note that `StartInterval` does not fire while the
+Mac sleeps, so a sleeping laptop reads as down — use `photo-sync power on`
+if the machine is meant to be always-on. Test with `photo-sync heartbeat`
+(add `--status down` to see the alert path).
 
 ## What a sync run does
 
