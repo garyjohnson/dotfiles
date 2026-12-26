@@ -178,6 +178,15 @@ Before creating CTs, allocating IPs, cloning guests, or deploying services via C
 - **`op://` values are 1Password references, not secrets.** An env var whose value starts with `op://` resolves through `op read "$VAR"` into a shell variable, or `op run -- <command>` for one-shot injection. Resolve once per script, not once per call — each resolution can prompt the user.
 - **Variable names advertise scope.** `COOLIFY_API_TOKEN_READ_ONLY` is read-only; writes fail with a permissions error. Match the operation to the scope the name promises, and when the scope is insufficient, ask for the right credential — don't hunt for alternates.
 
+## Agent conduct: service data and APIs
+
+- **Never modify an application's database directly.** No SQL writes, direct
+  row inserts, or editing SQLite/Postgres/other data files to configure or
+  change a service — even with a backup, and even when the schema looks simple.
+- **Use the official/public interface:** the service's API, CLI, or documented
+  UI flow. If that interface is unavailable (missing credentials, feature not
+  exposed, no API), **stop and ask the user** before considering any alternative.
+
 ## Agent conduct: blocked approvals
 
 - When an operation is blocked waiting for user approval (Touch ID, keychain, SSH-agent, 1Password prompt) or fails/times out on auth: **stop.** Do not hunt for workaround paths — alternate agent sockets, alternate keys, alternate credentials, retry loops, or environment manipulation.
