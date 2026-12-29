@@ -187,7 +187,6 @@ if command -v herdr >/dev/null 2>&1; then
     || warn "failed to link herdr worktreeinclude-sync plugin"
 fi
 symlink "$DOTFILES_DIR/oh-my-posh-themes" "$HOME/oh-my-posh-themes"
-symlink "$DOTFILES_DIR/agents/AGENTS.md"      "$HOME/AGENTS.md"
 symlink "$DOTFILES_DIR/agents/PENPOT_MCP.md"  "$HOME/PENPOT_MCP.md"
 
 # Individual .local/bin scripts
@@ -205,9 +204,11 @@ info "gti → git, vi → nvim, vim → nvim (typo-proof aliases 🐾)"
 
 # AI config
 symlink "$DOTFILES_DIR/.claude/settings.json" "$HOME/.claude/settings.json"
+symlink "$DOTFILES_DIR/agents/AGENTS.md" "$HOME/.claude/CLAUDE.md"
 
 # pi config — symlink shared configs, keep local runtime files
 mkdir -p "$HOME/.pi/agent"
+symlink "$DOTFILES_DIR/agents/AGENTS.md" "$HOME/.pi/agent/AGENTS.md"
 symlink "$DOTFILES_DIR/.pi/agent/models.json" "$HOME/.pi/agent/models.json"
 symlink "$DOTFILES_DIR/.pi/agent/settings.json" "$HOME/.pi/agent/settings.json"
 symlink "$DOTFILES_DIR/.pi/agent/themes" "$HOME/.pi/agent/themes"
