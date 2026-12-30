@@ -1,0 +1,260 @@
+{
+  "schema": 1,
+  "defaults": {
+    "ssh_timeout": 45,
+    "update_timeout": 1200,
+    "health_deadline": 180
+  },
+  "_comment": [
+    "Service inventory for the update-homelab skill.",
+    "host = ssh alias (from ~/.ssh/config). Mechanics (community-script, compose, update.sh)",
+    "are detected at runtime from the host; this file only carries metadata: which services",
+    "matter, their upstream release feed for release notes, and an optional health URL.",
+    "release: GitHub 'owner/repo', or {\"type\":\"gitea\",\"api\":\"<releases endpoint>\"}, or null.",
+    "version_probe: optional {\"type\":\"http\",\"url\":...,\"json_path\":\"version\"} or {\"type\":\"ssh\",\"cmd\":...}",
+    "enabled:false excludes a service (own updater, Coolify-managed, dev box)."
+  ],
+  "services": [
+    {
+      "id": "cap",
+      "name": "Cap",
+      "host": "cap",
+      "release": "CapSoftware/Cap",
+      "health_url": "https://cap.app.usefulbits.io"
+    },
+    {
+      "id": "yourownweigh",
+      "name": "YourOwnWeigh",
+      "host": "yourownweigh",
+      "release": null,
+      "health_url": "https://scale.home.usefulbits.io"
+    },
+    {
+      "id": "signoz",
+      "name": "SigNoz",
+      "host": "signoz",
+      "release": "SigNoz/signoz",
+      "health_url": "https://signoz.home.usefulbits.io"
+    },
+    {
+      "id": "openwebui",
+      "name": "OpenWebUI",
+      "host": "openwebui",
+      "release": "open-webui/open-webui",
+      "health_url": "https://openwebui.app.usefulbits.io"
+    },
+    {
+      "id": "forgejo",
+      "name": "Forgejo",
+      "host": "forgejo",
+      "release": {"type": "gitea", "api": "https://code.forgejo.org/api/v1/repos/forgejo/forgejo/releases"},
+      "health_url": "https://forgejo.app.usefulbits.io"
+    },
+    {
+      "id": "forgejo-postgres",
+      "name": "Forgejo Postgres",
+      "host": "forgejo-postgres",
+      "release": null
+    },
+    {
+      "id": "caddy-private",
+      "name": "caddy-private",
+      "host": "caddy-private",
+      "release": "caddyserver/caddy"
+    },
+    {
+      "id": "caddy-public",
+      "name": "caddy-public",
+      "host": "caddy-public",
+      "release": "caddyserver/caddy"
+    },
+    {
+      "id": "ntfy",
+      "name": "ntfy",
+      "host": "ntfy",
+      "release": "binwiederhier/ntfy",
+      "health_url": "https://ntfy.app.usefulbits.io"
+    },
+    {
+      "id": "uptimekuma",
+      "name": "Uptime Kuma",
+      "host": "uptimekuma",
+      "release": "louislam/uptime-kuma",
+      "version_probe": {
+        "type": "ssh",
+        "cmd": "sed -n 's/.*\"version\": \"\\([^\"]*\\)\".*/\\1/p' /opt/uptime-kuma/package.json | head -1"
+      },
+      "health_url": "https://uptimekuma.home.usefulbits.io"
+    },
+    {
+      "id": "shlink",
+      "name": "Shlink",
+      "host": "shlink",
+      "release": "shlinkio/shlink"
+    },
+    {
+      "id": "open-terminal",
+      "name": "Open Terminal",
+      "host": "open-terminal",
+      "release": null
+    },
+    {
+      "id": "langfuse",
+      "name": "Langfuse",
+      "host": "langfuse",
+      "release": "langfuse/langfuse"
+    },
+    {
+      "id": "penpot",
+      "name": "Penpot",
+      "host": "penpot",
+      "release": "penpot/penpot"
+    },
+    {
+      "id": "larapaper",
+      "name": "Larapaper",
+      "host": "larapaper",
+      "release": null
+    },
+    {
+      "id": "openhands",
+      "name": "OpenHands",
+      "host": "openhands",
+      "release": "All-Hands-AI/OpenHands",
+      "health_url": "https://openhands.home.usefulbits.io"
+    },
+    {
+      "id": "update-collector",
+      "name": "update-collector",
+      "host": "update-collector",
+      "release": null,
+      "health_url": "https://updates.home.usefulbits.io"
+    },
+    {
+      "id": "forgejo-runner",
+      "name": "Forgejo Runner (VM 110)",
+      "host": "forgejo-runner",
+      "release": {"type": "gitea", "api": "https://code.forgejo.org/api/v1/repos/forgejo/runner/releases"}
+    },
+    {
+      "id": "forgejo-runner-2",
+      "name": "Forgejo Runner 2",
+      "host": "forgejo-runner-2",
+      "release": {"type": "gitea", "api": "https://code.forgejo.org/api/v1/repos/forgejo/runner/releases"}
+    },
+    {
+      "id": "forgejo-runner-3",
+      "name": "Forgejo Runner 3",
+      "host": "forgejo-runner-3",
+      "release": {"type": "gitea", "api": "https://code.forgejo.org/api/v1/repos/forgejo/runner/releases"}
+    },
+    {
+      "id": "forgejo-runner-4",
+      "name": "Forgejo Runner 4",
+      "host": "forgejo-runner-4",
+      "release": {"type": "gitea", "api": "https://code.forgejo.org/api/v1/repos/forgejo/runner/releases"}
+    },
+    {
+      "id": "garage",
+      "name": "Garage",
+      "host": "garage",
+      "release": "deuxfleurs/garage",
+      "health_url": "https://garage.home.usefulbits.io"
+    },
+    {
+      "id": "seafile",
+      "name": "Seafile",
+      "host": "seafile",
+      "release": "haiwen/seafile"
+    },
+    {
+      "id": "immich",
+      "name": "Immich",
+      "host": "immich",
+      "release": "immich-app/immich"
+    },
+    {
+      "id": "coolify",
+      "name": "Coolify",
+      "host": "coolify",
+      "release": null,
+      "enabled": false,
+      "skip_reason": "Coolify-managed (own image scans/autoupdates)"
+    },
+    {
+      "id": "coolify-serve",
+      "name": "Coolify serve 1",
+      "host": "coolify-serve",
+      "release": null,
+      "enabled": false,
+      "skip_reason": "Coolify build server"
+    },
+    {
+      "id": "coolify-serve-2",
+      "name": "Coolify serve 2",
+      "host": "coolify-serve-2",
+      "release": null,
+      "enabled": false,
+      "skip_reason": "Coolify build server"
+    },
+    {
+      "id": "coolify-serve-3",
+      "name": "Coolify serve 3",
+      "host": "coolify-serve-3",
+      "release": null,
+      "enabled": false,
+      "skip_reason": "Coolify build server"
+    },
+    {
+      "id": "coolify-serve-4",
+      "name": "Coolify serve 4",
+      "host": "coolify-serve-4",
+      "release": null,
+      "enabled": false,
+      "skip_reason": "Coolify build server"
+    },
+    {
+      "id": "dev3",
+      "name": "dev3",
+      "host": "dev3",
+      "release": null,
+      "enabled": false,
+      "skip_reason": "dev box, not a service"
+    },
+    {
+      "id": "plex",
+      "name": "Plex",
+      "host": "plex",
+      "release": null,
+      "health_url": "https://plex.app.usefulbits.io",
+      "enabled": false,
+      "skip_reason": "vendor updater (apt)"
+    },
+    {
+      "id": "jellyfin",
+      "name": "Jellyfin",
+      "host": "jellyfin",
+      "release": null,
+      "enabled": false,
+      "skip_reason": "vendor updater (apt repo)"
+    },
+    {
+      "id": "truenas",
+      "name": "TrueNAS",
+      "host": "truenas",
+      "release": null,
+      "health_url": "https://truenas.home.usefulbits.io",
+      "enabled": false,
+      "skip_reason": "own updater (TrueNAS UI)"
+    },
+    {
+      "id": "homeassistant",
+      "name": "Home Assistant",
+      "host": "homeassistant",
+      "release": null,
+      "health_url": "https://homeassistant.home.usefulbits.io",
+      "enabled": false,
+      "skip_reason": "own updater (HA supervisor)"
+    }
+  ]
+}
