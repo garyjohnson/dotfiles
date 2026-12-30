@@ -46,35 +46,35 @@ with prompts, run with `--only` on a subset of hosts, or suggest they set the
 
 ## 2. Present the checklist
 
-Every update with `update_available: true` is **enabled by default** (`[x]`). Keep it
-extremely compact — one line per service, flags only where they exist:
+Every update with `update_available: true` is **enabled by default**. Use the
+`checklist` tool (from the `checklist` extension in `~/.pi/agent/extensions/`) so the
+user toggles rows with space and confirms with enter — do not print a markdown list and
+ask for numbers:
 
 ```
-Homelab updates — 5 available
-
-[x] 1  cap        0.4.2 → 0.5.0   ⚠ breaking: env var renamed   🔒 CVE-2026-1234   ✨ timeline UI
-[x] 2  openwebui  0.5.10 → 0.5.12 — ✨ new search filters
-[x] 3  ntfy       2.11 → 2.12     ⚠ migration: run schema step
-[x] 4  uptimekuma 1.23.15 → 1.23.16 — (no notable notes)
-[x] 5  langfuse   3.1 → 3.2       🔒 security fix · ✨ S3 export
-
-Skip any? Reply with numbers to skip (e.g. "skip 3"), or "all" / "none".
+checklist(
+  title: "Homelab updates — 5 available",
+  items: [
+    { id: "cap",       label: "cap        0.4.2 → 0.5.0",  detail: "⚠ breaking: env var renamed · 🔒 CVE-2026-1234 · ✨ timeline UI" },
+    { id: "openwebui", label: "openwebui  0.5.10 → 0.5.12", detail: "✨ new search filters" },
+    { id: "ntfy",      label: "ntfy       2.11 → 2.12",   detail: "⚠ migration: run schema step" },
+    { id: "uptimekuma",label: "uptimekuma 1.23.15 → 1.23.16", detail: "no notable notes" }
+  ]
+)
 ```
 
-Flag legend: `⚠ breaking` (or `⚠ migration` with the step), `🔒 security`, `✨ features`.
-Services with no update: one summary line (`current: 12 services`) — do not list them.
-Unreachable/disabled services: one line each with the reason.
+Keep labels and details to one short line each. Flags: `⚠ breaking` (or `⚠ migration`
+with the step), `🔒 security`, `✨ features`. Services with no update are **not** items —
+summarize them in one sentence (`current: 12 services`). Services the check could not
+judge (`unknown_state: true`) are not items either; mention them separately and offer to
+force them.
 
-Services the check could not judge (`unknown_state: true` — no version probe and no
-container images, so only the updater is known to exist) go in a separate short line
-below the list, **unchecked by default**, asking whether to update them anyway:
+The tool returns the selected ids. Pass them to `apply --only <ids>` (or
+`--skip` for the complement). If the tool reports the UI is unavailable (non-TUI),
+fall back to a compact markdown list with `[x]` boxes and ask the user to reply with
+what to skip.
 
-```
-unknown state (no version probe): shlink, penpot  — update these too? [ ]
-```
-
-Then wait for the user's answer. Accept "all", "none", or numbers to skip; confirm the
-final selection before touching anything.
+Wait for the user's answer before touching anything.
 
 ## 3. Apply the selected updates
 
