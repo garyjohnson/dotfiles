@@ -74,14 +74,7 @@ def http_status(url: str, timeout: int = 15) -> int | None:
 
 def ssh(host: str, script: str, timeout: int = 45, stdin_devnull: bool = False):
     """Run a bash script on host over ssh. Returns (rc, stdout, stderr)."""
-    cmd = [
-        "ssh",
-        "-o", "BatchMode=yes",
-        "-o", "ConnectTimeout=8",
-        "-o", "StrictHostKeyChecking=accept-new",
-        host,
-        "bash -s",
-    ]
+    cmd = ssh_argv(host) + ["bash -s"]
     try:
         p = subprocess.run(
             cmd,
@@ -95,6 +88,30 @@ def ssh(host: str, script: str, timeout: int = 45, stdin_devnull: bool = False):
         return 124, "", f"ssh {host} timed out after {timeout}s"
     except FileNotFoundError:
         return 127, "", "ssh not found"
+
+
+def ssh_argv(host: str) -> list[str]:
+    """ssh argv with connection multiplexing.
+
+    One 1Password approval per host instead of one per ssh call: the first
+    connection opens a master, later calls (update, health polls) reuse it.
+    """
+    mux = CACHE_DIR / "ssh-mux"
+    mux.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(mux, 0o700)
+    except OSError:
+        pass
+    return [
+        "ssh",
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=8",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ControlMaster=auto",
+        "-o", f"ControlPath={mux}/%C",
+        "-o", "ControlPersist=900",
+        host,
+    ]
 
 
 PROBE_SCRIPT = r"""
@@ -684,7 +701,7 @@ def apply_one(entry: dict, plan_entry: dict, run_dir: Path, deadline: int,
     full = f"set -o pipefail; {cmd}"
     try:
         p = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, full],
+            ssh_argv(host) + [full],
             input="", capture_output=True, text=True, timeout=update_timeout,
         )
         out, rc = (p.stdout or "") + (p.stderr or ""), p.returncode
@@ -840,13 +857,13 @@ def main() -> int:
     p = sub.add_parser("probe")
     p.add_argument("--hosts")
     p.add_argument("--json")
-    p.add_argument("--jobs", type=int, default=8)
+    p.add_argument("--jobs", type=int, default=1)
     p.set_defaults(func=cmd_probe)
 
     p = sub.add_parser("check")
     p.add_argument("--only")
     p.add_argument("--json")
-    p.add_argument("--jobs", type=int, default=8)
+    p.add_argument("--jobs", type=int, default=1)
     p.add_argument("--quiet", action="store_true")
     p.set_defaults(func=cmd_check)
 

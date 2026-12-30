@@ -35,6 +35,15 @@ If SSH reports `agent refused operation` / `Permission denied` for a host, that 
 1Password SSH agent waiting on approval — **stop and tell the user**, do not retry or
 work around it.
 
+### 1Password prompts
+
+Every guest has its own SSH key, so each host needs one approval. The script keeps an
+SSH ControlMaster per host (`ControlPersist=900`) and `check`/`probe` default to
+`--jobs 1`, so prompts arrive **one at a time** and the update + health polling that
+follows reuse the same connection without prompting again. If the user cannot keep up
+with prompts, run with `--only` on a subset of hosts, or suggest they set the
+1Password SSH agent to allow for the session.
+
 ## 2. Present the checklist
 
 Every update with `update_available: true` is **enabled by default** (`[x]`). Keep it
