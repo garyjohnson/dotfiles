@@ -150,7 +150,12 @@
       "name": "OpenHands",
       "host": "openhands",
       "release": "All-Hands-AI/OpenHands",
-      "health_url": "https://openhands.home.usefulbits.io"
+      "health_url": "https://openhands.home.usefulbits.io",
+      "version_probe": {
+        "type": "ssh",
+        "cmd": "sed -n 's/.*\"version\": *\"\\([^\"]*\\)\".*/\\1/p' /usr/lib/node_modules/@openhands/agent-canvas/package.json | head -1"
+      },
+      "update_cmd": "sudo -n /root/update.sh"
     },
     {
       "id": "update-collector",
@@ -168,6 +173,10 @@
       "release": {
         "type": "gitea",
         "api": "https://code.forgejo.org/api/v1/repos/forgejo/runner/releases"
+      },
+      "version_probe": {
+        "type": "ssh",
+        "cmd": "/usr/local/bin/forgejo-runner --version | awk '{print $3}' | sed 's/^v//'"
       }
     },
     {
@@ -177,6 +186,10 @@
       "release": {
         "type": "gitea",
         "api": "https://code.forgejo.org/api/v1/repos/forgejo/runner/releases"
+      },
+      "version_probe": {
+        "type": "ssh",
+        "cmd": "/usr/local/bin/forgejo-runner --version | awk '{print $3}' | sed 's/^v//'"
       }
     },
     {
@@ -186,6 +199,10 @@
       "release": {
         "type": "gitea",
         "api": "https://code.forgejo.org/api/v1/repos/forgejo/runner/releases"
+      },
+      "version_probe": {
+        "type": "ssh",
+        "cmd": "/usr/local/bin/forgejo-runner --version | awk '{print $3}' | sed 's/^v//'"
       }
     },
     {
@@ -195,6 +212,10 @@
       "release": {
         "type": "gitea",
         "api": "https://code.forgejo.org/api/v1/repos/forgejo/runner/releases"
+      },
+      "version_probe": {
+        "type": "ssh",
+        "cmd": "/usr/local/bin/forgejo-runner --version | awk '{print $3}' | sed 's/^v//'"
       }
     },
     {

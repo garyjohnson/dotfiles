@@ -480,24 +480,24 @@ def detect_update_cmd(entry: dict, probe: dict) -> tuple[str | None, str, str]:
     if slug and cs_update_kind(slug) != "os-only":
         return "update", "community-script", slug
 
+    # an explicit app update script (e.g. /root/update.sh) wins over bare compose pull
+    scripts = probe.get("update_scripts", [])
+    if scripts:
+        scripts = sorted(scripts, key=lambda s: 0 if s == "/root/update.sh" else 1)
+        s = scripts[0]
+        return f"cd {os.path.dirname(s)} && bash {s}", "script", ""
+
     # compose project for this service: prefer one whose path mentions the id
     composes = list(probe.get("compose", []))
     sid = entry["id"].lower()
     composes.sort(key=lambda p: 0 if sid in p.lower() else 1)
     compose = entry.get("compose") or (composes[0] if composes else None)
     if compose:
-        cdir = os.path.dirname(compose)
-        for s in probe.get("update_scripts", []):
-            if os.path.dirname(s) == cdir:
-                return f"cd {cdir} && sh {s}", "compose-script", ""
         return (
             f"docker compose -f {compose} pull && docker compose -f {compose} up -d --remove-orphans",
             "compose",
             "",
         )
-
-    for s in probe.get("update_scripts", []):
-        return f"cd {os.path.dirname(s)} && sh {s}", "script", ""
 
     return None, "unknown", ""
 
