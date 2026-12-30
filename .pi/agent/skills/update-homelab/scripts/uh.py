@@ -138,6 +138,26 @@ fi
 systemctl list-units --type=service --state=running --no-legend 2>/dev/null | awk '{print $1}' \
   | grep -vE '^(ssh|systemd|dbus|cron|rsyslog|getty|container-|networking|ifup|qemu|chrony|unattended|user@|serial|console|postfix|avahi|rpc|nfs|smartd|zfs|open-iscsi|multipathd|polkit|udisks|ModemManager|irqbalance|dropbear|dnsmasq|kmod|rsync|sysfsutils)' \
   | sed 's/^/unit=/'
+# --- version candidates (for services that run natively, no container image) ---
+for d in /root/.local/share/uv/tools/*/lib/python*/site-packages/*.dist-info/METADATA; do
+  [ -f "$d" ] || continue
+  v=$(sed -n 's/^Version: *//p' "$d" | head -1)
+  [ -n "$v" ] && echo "pyver=${d}|${v}"
+done
+for p in /opt/*/package.json /root/*/package.json /opt/*/*/package.json; do
+  [ -f "$p" ] || continue
+  v=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$p" | head -1)
+  [ -n "$v" ] && echo "nodever=${p}|${v}"
+done
+n=0
+for c in $(command -v ntfy caddy forgejo forgejo-runner garage 2>/dev/null) /usr/local/bin/* /opt/*/*; do
+  [ "$n" -lt 25 ] || break
+  [ -x "$c" ] && [ -f "$c" ] || continue
+  case "$c" in *update*|*dpkg*|*python*|*/node_modules/*) continue;; esac
+  n=$((n+1))
+  v=$(timeout 2 "$c" --version 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+[0-9A-Za-z.+~-]*' | head -1)
+  [ -n "$v" ] && echo "binver=${c}|${v}"
+done
 """
 
 
@@ -156,6 +176,7 @@ def probe_host(host: str, timeout: int = 45) -> dict:
         "containers": [],
         "digests": {},
         "units": [],
+        "versions": {},
     }
     if rc != 0 and not out.strip():
         return info
@@ -182,6 +203,9 @@ def probe_host(host: str, timeout: int = 45) -> dict:
             info["digests"][img] = digs.strip()
         elif key == "unit":
             info["units"].append(val)
+        elif key in ("pyver", "nodever", "binver"):
+            name, _, ver = val.partition("|")
+            info["versions"][f"{key}:{name}"] = ver
     return info
 
 
@@ -421,6 +445,32 @@ def detect_update_cmd(entry: dict, probe: dict) -> tuple[str | None, str, str]:
     return None, "unknown", ""
 
 
+def pick_version(entry: dict, probe: dict) -> tuple[str | None, str | None]:
+    """Pick a plausible installed version from what the host probe found."""
+    cands = probe.get("versions") or {}
+    if not cands:
+        return None, None
+    tokens = [
+        re.sub(r"[^a-z0-9]", "", t)
+        for t in re.split(r"[\s_\-.]+", (entry["id"] + " " + entry.get("name", "")).lower())
+    ]
+    tokens = [t for t in tokens if len(t) > 2]
+
+    def score(k: str) -> int:
+        norm = re.sub(r"[^a-z0-9]", "", k.lower())
+        s = sum(10 for t in tokens if t in norm)
+        if k.startswith("binver:"):
+            s += 3
+        elif k.startswith("nodever:"):
+            s += 2
+        return s
+
+    best = max(cands, key=score)
+    if score(best) == 0 and len(cands) > 1:
+        return None, None
+    return cands[best], best
+
+
 def version_of(entry: dict, probe: dict) -> str | None:
     vp = entry.get("version_probe")
     if not vp:
@@ -451,6 +501,7 @@ def check_service(entry: dict, timeout: int = 45) -> dict:
         "kind": "unknown",
         "slug": "",
         "current_version": None,
+        "version_source": None,
         "latest_version": None,
         "update_available": False,
         "unknown_state": False,
@@ -516,6 +567,11 @@ def check_service(entry: dict, timeout: int = 45) -> dict:
         )
 
     installed = version_of(entry, probe)
+    result["version_source"] = "version_probe" if installed else None
+    if installed is None and not entry.get("version_probe"):
+        installed, source = pick_version(entry, probe)
+        if installed:
+            result["version_source"] = source
     result["current_version"] = installed
 
     rel_spec = entry.get("release")
@@ -695,6 +751,13 @@ def apply_one(entry: dict, plan_entry: dict, run_dir: Path, deadline: int,
         res["stage"] = "pre-probe"
         res["problems"] = ["no update mechanism detected"]
         return res
+    latest = (plan_entry.get("latest_version") or "").lstrip("v")
+    if "{latest}" in cmd:
+        if not latest:
+            res["stage"] = "pre-probe"
+            res["problems"] = ["update_cmd needs {latest} but the plan has no latest version"]
+            return res
+        cmd = cmd.replace("{latest}", latest)
     res["kind"] = kind
     res["command"] = cmd
 

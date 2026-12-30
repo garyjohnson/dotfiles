@@ -41,39 +41,67 @@
       "name": "OpenWebUI",
       "host": "openwebui",
       "release": "open-webui/open-webui",
+      "version_probe": {
+        "type": "ssh",
+        "cmd": "grep -m1 '^Version:' /root/.local/share/uv/tools/open-webui/lib/python*/site-packages/open_webui-*.dist-info/METADATA | cut -d' ' -f2"
+      },
       "health_url": "https://openwebui.app.usefulbits.io"
     },
     {
       "id": "forgejo",
       "name": "Forgejo",
       "host": "forgejo",
-      "release": {"type": "gitea", "api": "https://code.forgejo.org/api/v1/repos/forgejo/forgejo/releases"},
-      "health_url": "https://forgejo.app.usefulbits.io"
+      "release": {
+        "type": "gitea",
+        "api": "https://code.forgejo.org/api/v1/repos/forgejo/forgejo/releases"
+      },
+      "health_url": "https://forgejo.app.usefulbits.io",
+      "version_probe": {
+        "type": "ssh",
+        "cmd": "/usr/local/bin/forgejo --version | awk '{print $3}' | cut -d+ -f1"
+      }
     },
     {
       "id": "forgejo-postgres",
       "name": "Forgejo Postgres",
       "host": "forgejo-postgres",
-      "release": null
+      "release": null,
+      "enabled": false,
+      "skip_reason": "apt-managed postgres (unattended security updates)"
     },
     {
       "id": "caddy-private",
       "name": "caddy-private",
       "host": "caddy-private",
-      "release": "caddyserver/caddy"
+      "release": "caddyserver/caddy",
+      "version_probe": {
+        "type": "ssh",
+        "cmd": "caddy version | awk '{print $1}'"
+      },
+      "update_cmd": "set -e; V={latest}; cd /tmp; curl -fsSL -o caddy.tgz \"https://github.com/caddyserver/caddy/releases/download/v$V/caddy_${V}_linux_amd64.tar.gz\"; tar xzf caddy.tgz caddy; caddy validate --config /etc/caddy/Caddyfile; install -m 0755 caddy /usr/bin/caddy; systemctl reload caddy; rm -f caddy caddy.tgz"
     },
     {
       "id": "caddy-public",
       "name": "caddy-public",
       "host": "caddy-public",
-      "release": "caddyserver/caddy"
+      "release": "caddyserver/caddy",
+      "enabled": false,
+      "skip_reason": "custom xcaddy build (apt-held); rebuild per caddy-public note",
+      "version_probe": {
+        "type": "ssh",
+        "cmd": "caddy version | awk '{print $1}'"
+      }
     },
     {
       "id": "ntfy",
       "name": "ntfy",
       "host": "ntfy",
       "release": "binwiederhier/ntfy",
-      "health_url": "https://ntfy.app.usefulbits.io"
+      "health_url": "https://ntfy.app.usefulbits.io",
+      "version_probe": {
+        "type": "ssh",
+        "cmd": "ntfy --version | awk '{print $3}'"
+      }
     },
     {
       "id": "uptimekuma",
@@ -134,32 +162,51 @@
       "id": "forgejo-runner",
       "name": "Forgejo Runner (VM 110)",
       "host": "forgejo-runner",
-      "release": {"type": "gitea", "api": "https://code.forgejo.org/api/v1/repos/forgejo/runner/releases"}
+      "release": {
+        "type": "gitea",
+        "api": "https://code.forgejo.org/api/v1/repos/forgejo/runner/releases"
+      }
     },
     {
       "id": "forgejo-runner-2",
       "name": "Forgejo Runner 2",
       "host": "forgejo-runner-2",
-      "release": {"type": "gitea", "api": "https://code.forgejo.org/api/v1/repos/forgejo/runner/releases"}
+      "release": {
+        "type": "gitea",
+        "api": "https://code.forgejo.org/api/v1/repos/forgejo/runner/releases"
+      }
     },
     {
       "id": "forgejo-runner-3",
       "name": "Forgejo Runner 3",
       "host": "forgejo-runner-3",
-      "release": {"type": "gitea", "api": "https://code.forgejo.org/api/v1/repos/forgejo/runner/releases"}
+      "release": {
+        "type": "gitea",
+        "api": "https://code.forgejo.org/api/v1/repos/forgejo/runner/releases"
+      }
     },
     {
       "id": "forgejo-runner-4",
       "name": "Forgejo Runner 4",
       "host": "forgejo-runner-4",
-      "release": {"type": "gitea", "api": "https://code.forgejo.org/api/v1/repos/forgejo/runner/releases"}
+      "release": {
+        "type": "gitea",
+        "api": "https://code.forgejo.org/api/v1/repos/forgejo/runner/releases"
+      }
     },
     {
       "id": "garage",
       "name": "Garage",
       "host": "garage",
-      "release": "deuxfleurs/garage",
-      "health_url": "https://garage.home.usefulbits.io"
+      "release": {
+        "type": "gitea",
+        "api": "https://git.deuxfleurs.fr/api/v1/repos/Deuxfleurs/garage/releases"
+      },
+      "health_url": "https://garage.home.usefulbits.io",
+      "version_probe": {
+        "type": "ssh",
+        "cmd": "garage --version | head -1 | awk '{print $2}'"
+      }
     },
     {
       "id": "seafile",
@@ -171,7 +218,11 @@
       "id": "immich",
       "name": "Immich",
       "host": "immich",
-      "release": "immich-app/immich"
+      "release": "immich-app/immich",
+      "version_probe": {
+        "type": "ssh",
+        "cmd": "sed -n 's/.*\"version\": *\"\\([^\"]*\\)\".*/\\1/p' /opt/immich/app/package.json | head -1"
+      }
     },
     {
       "id": "coolify",

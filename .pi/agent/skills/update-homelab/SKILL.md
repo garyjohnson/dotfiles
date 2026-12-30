@@ -128,7 +128,11 @@ newest first — follow `agents/HOMELAB_NOTES.md`. Don't edit the vault unasked.
 - `uh.py probe --hosts cap,openwebui` prints what the detector sees per host.
 - `version_probe` (`{"type":"http","url":…,"json_path":"version"}` or
   `{"type":"ssh","cmd":…}`) lets a service show `installed → latest` instead of digest
-  drift. Add one only after confirming it returns a plain version string.
+  drift. Add one only after confirming it returns a plain version string. When no probe
+  is set, the host probe falls back to scanning `dist-info/METADATA`, `package.json` and
+  binary `--version` output (`version_source` in the plan says where the number came from).
+- `update_cmd` in the registry overrides auto-detection and may use `{latest}` (the plan's
+  latest upstream version, no leading `v`) — e.g. caddy-private's binary install.
 - The registry mirrors `~/repositories/obsidian-notes/Notes/Homelab/IPs.md` for which
   guests exist; `~/repositories/infra` owns the release ledger and Renovate flow, so
   don't duplicate version pinning here.
