@@ -131,6 +131,8 @@ if command -v docker >/dev/null 2>&1; then
     echo "digest=${img}|${d}"
   done
   for f in /root/docker-compose.yml /root/docker-compose.yaml /root/compose.yml /root/compose.yaml \
+           /root/*/docker-compose.yml /root/*/docker-compose.yaml /root/*/compose.yml /root/*/compose.yaml \
+           /root/*/*/docker-compose.yml /root/*/*/compose.yml \
            /opt/*/compose.yaml /opt/*/compose.yml /opt/*/docker-compose.yml /opt/*/docker-compose.yaml; do
     [ -f "$f" ] && echo "compose=$f"
   done
@@ -420,19 +422,74 @@ def release_summary(rel: dict) -> dict:
 # ------------------------------------------------------------- check logic
 
 
+CS_CACHE = CACHE_DIR / "cs-scripts"
+
+
+def cs_update_kind(slug: str) -> str:
+    """Does community-script ct/<slug>.sh actually update the app?
+
+    Many ct scripts (docker, forgejo, ntfy, ...) only call `run_os_update` in
+    update_script — they refresh OS packages / the Docker engine and never
+    touch the application. Returns "app", "os-only" or "unknown".
+    """
+    if not slug:
+        return "unknown"
+    CS_CACHE.mkdir(parents=True, exist_ok=True)
+    path = CS_CACHE / f"{slug}.sh"
+    if not path.exists():
+        url = f"https://raw.githubusercontent.com/community-scripts/ProxmoxVE/main/ct/{slug}.sh"
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                path.write_text(r.read().decode())
+        except Exception:
+            return "unknown"
+    try:
+        text = path.read_text()
+    except Exception:
+        return "unknown"
+    m = re.search(r"function update_script\(\)\s*\{(.*?)\n\}", text, re.S)
+    if not m:
+        return "unknown"
+    body = m.group(1)
+    substantive = [
+        ln.strip()
+        for ln in body.splitlines()
+        if ln.strip()
+        and not re.match(
+            r"^(header_info|check_container_|msg_|color|exit|fi|done|esac|if\b|then\b|else\b|#)",
+            ln.strip(),
+        )
+        and "run_os_update" not in ln
+    ]
+    return "app" if substantive else "os-only"
+
+
 def detect_update_cmd(entry: dict, probe: dict) -> tuple[str | None, str, str]:
-    """Return (update_cmd, kind, slug) for a service based on its host probe."""
+    """Return (update_cmd, kind, slug) for a service based on its host probe.
+
+    A community-script whose update_script only runs run_os_update (slug
+    "docker", "forgejo", "ntfy", ...) refreshes OS packages / the Docker
+    engine and never the application — those must go through an app script or
+    compose pull.
+    """
     if entry.get("update_cmd"):
         return entry["update_cmd"], "custom", ""
 
-    if probe.get("cs_slug"):
-        return "update", "community-script", probe["cs_slug"]
+    slug = probe.get("cs_slug") or ""
+    if slug and cs_update_kind(slug) != "os-only":
+        return "update", "community-script", slug
 
-    compose = entry.get("compose") or (probe["compose"][0] if probe.get("compose") else None)
+    # compose project for this service: prefer one whose path mentions the id
+    composes = list(probe.get("compose", []))
+    sid = entry["id"].lower()
+    composes.sort(key=lambda p: 0 if sid in p.lower() else 1)
+    compose = entry.get("compose") or (composes[0] if composes else None)
     if compose:
-        # prefer a captured update script next to the compose file
+        cdir = os.path.dirname(compose)
         for s in probe.get("update_scripts", []):
-            return f"cd {os.path.dirname(compose)} && sh {s}", "compose-script", ""
+            if os.path.dirname(s) == cdir:
+                return f"cd {cdir} && sh {s}", "compose-script", ""
         return (
             f"docker compose -f {compose} pull && docker compose -f {compose} up -d --remove-orphans",
             "compose",
@@ -440,7 +497,7 @@ def detect_update_cmd(entry: dict, probe: dict) -> tuple[str | None, str, str]:
         )
 
     for s in probe.get("update_scripts", []):
-        return f"cd /root && sh {s}", "script", ""
+        return f"cd {os.path.dirname(s)} && sh {s}", "script", ""
 
     return None, "unknown", ""
 
@@ -506,6 +563,8 @@ def check_service(entry: dict, timeout: int = 45) -> dict:
         "update_available": False,
         "unknown_state": False,
         "update_cmd": None,
+        "update_scripts": [],
+        "compose": [],
         "images": [],
         "releases": [],
         "health_url": entry.get("health_url"),
@@ -540,6 +599,16 @@ def check_service(entry: dict, timeout: int = 45) -> dict:
     result["kind"] = kind
     result["slug"] = slug
     result["update_cmd"] = cmd
+    result["update_scripts"] = probe.get("update_scripts", [])
+    result["compose"] = probe.get("compose", [])
+    if probe.get("cs_slug"):
+        ck = cs_update_kind(probe["cs_slug"])
+        result["cs_update_kind"] = ck
+        if ck == "os-only":
+            result["warnings"].append(
+                f"community-script '{probe['cs_slug']}' update_script only runs OS updates "
+                "(run_os_update) — it does not update this app"
+            )
     if not cmd:
         result["warnings"].append("no update mechanism detected")
 

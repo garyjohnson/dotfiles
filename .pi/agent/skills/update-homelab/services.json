@@ -136,7 +136,8 @@
       "id": "penpot",
       "name": "Penpot",
       "host": "penpot",
-      "release": "penpot/penpot"
+      "release": "penpot/penpot",
+      "skip_reason": "host unreachable (192.168.14.15 no route)"
     },
     {
       "id": "larapaper",
@@ -156,7 +157,9 @@
       "name": "update-collector",
       "host": "update-collector",
       "release": null,
-      "health_url": "https://updates.home.usefulbits.io"
+      "health_url": "https://updates.home.usefulbits.io",
+      "enabled": false,
+      "skip_reason": "no ssh key; access via proxmox01 pct exec 139"
     },
     {
       "id": "forgejo-runner",
